@@ -36,10 +36,12 @@ pub(super) fn refresh(
     {
         delta.changes
     } else {
-        fetched = match repo.changes(previous.as_deref(), revision) {
+        fetched = match repo.compare_trees(previous.as_deref(), revision, false) {
             Err(error) if previous.is_some() => {
                 // A rebase and garbage collection can remove the cached tree from Git.
-                let tree = repo.changes(None, revision).with_context(|| error)?;
+                let tree = repo
+                    .compare_trees(None, revision, false)
+                    .with_context(|| error)?;
                 db.execute_batch("DELETE FROM file_fts; DELETE FROM files;")?;
                 tree
             }

@@ -15,15 +15,51 @@ struct Node<'a> {
     paths: Option<Vec<Vec<u8>>>,
 }
 
+type Touch = (i64, usize);
+
+struct CoChanges {
+    // A bulk commit (often the initial tree) can touch every seed. Its one
+    // vote per path is already recorded in by_path, so share that membership.
+    widest: Touch,
+    other_counts: HashMap<Vec<u8>, i64>,
+}
+
+impl CoChanges {
+    fn new(commits: &BTreeSet<Touch>, nodes: &[Node<'_>]) -> Self {
+        let widest = *commits
+            .iter()
+            .max_by_key(|(_, i)| nodes[*i].paths.as_ref().unwrap().len())
+            .unwrap();
+        let mut other_counts = HashMap::new();
+        for &touch in commits {
+            if touch != widest {
+                update_counts(
+                    &mut other_counts,
+                    nodes[touch.1].paths.as_ref().unwrap(),
+                    true,
+                );
+            }
+        }
+        Self {
+            widest,
+            other_counts,
+        }
+    }
+
+    fn count(&self, path: &[u8], commits: &BTreeSet<Touch>) -> i64 {
+        self.other_counts.get(path).copied().unwrap_or(0)
+            + i64::from(commits.contains(&self.widest))
+    }
+}
+
 /// Derived from store::reachable's mined graph, including its shallow boundaries.
 /// Touch rows enter the cache only when ranking a revision that can reach them.
 pub(super) struct TouchHistory<'a> {
     nodes: Vec<Node<'a>>,
     by_hash: HashMap<&'a str, usize>,
     current: Option<usize>,
-    by_path: HashMap<Vec<u8>, BTreeSet<(i64, usize)>>,
-    seed: Option<Vec<u8>>,
-    shared: HashMap<Vec<u8>, i64>,
+    by_path: HashMap<Vec<u8>, BTreeSet<Touch>>,
+    by_seed: HashMap<Vec<u8>, CoChanges>,
 }
 
 impl<'a> TouchHistory<'a> {
@@ -44,8 +80,7 @@ impl<'a> TouchHistory<'a> {
                 .collect(),
             current: None,
             by_path: HashMap::new(),
-            seed: None,
-            shared: HashMap::new(),
+            by_seed: HashMap::new(),
         }
     }
 
@@ -92,6 +127,11 @@ impl<'a> TouchHistory<'a> {
             let paths = node.paths.as_ref().unwrap();
             let stamp = (node.commit.committed_at, i);
             for path in paths {
+                if let Some(shared) = self.by_seed.get_mut(path)
+                    && stamp != shared.widest
+                {
+                    update_counts(&mut shared.other_counts, paths, add);
+                }
                 if add {
                     self.by_path.entry(path.clone()).or_default().insert(stamp);
                 } else {
@@ -101,13 +141,6 @@ impl<'a> TouchHistory<'a> {
                         self.by_path.remove(path);
                     }
                 }
-            }
-            if self
-                .seed
-                .as_ref()
-                .is_some_and(|seed| paths.binary_search(seed).is_ok())
-            {
-                update_counts(&mut self.shared, paths, add);
             }
             for parent in &node.commit.parents {
                 pending.push(
@@ -122,26 +155,21 @@ impl<'a> TouchHistory<'a> {
     }
 
     pub fn signals(&mut self, seed: Option<&[u8]>) -> Vec<PathTouch> {
-        if self.seed.as_deref() != seed {
-            self.shared.clear();
-            if let Some(commits) = seed.and_then(|path| self.by_path.get(path)) {
-                for &(_, i) in commits {
-                    update_counts(
-                        &mut self.shared,
-                        self.nodes[i].paths.as_ref().unwrap(),
-                        true,
-                    );
-                }
-            }
-            self.seed = seed.map(<[u8]>::to_vec);
-        }
+        let shared = seed.and_then(|path| -> Option<&CoChanges> {
+            let commits = self.by_path.get(path)?;
+            Some(
+                self.by_seed
+                    .entry(path.to_vec())
+                    .or_insert_with(|| CoChanges::new(commits, &self.nodes)),
+            )
+        });
         self.by_path
             .iter()
             .map(|(path, commits)| {
                 (
                     path.clone(),
                     commits.last().unwrap().0,
-                    self.shared.get(path).copied().unwrap_or(0),
+                    shared.map_or(0, |counts| counts.count(path, commits)),
                 )
             })
             .collect()
@@ -179,24 +207,28 @@ mod tests {
             INSERT INTO commit_parents VALUES ('left', 0, 'root'), ('right', 0, 'root'),
                 ('merge', 0, 'left'), ('merge', 1, 'right');
             INSERT INTO commit_paths VALUES ('root', X'61'), ('root', X'62'),
-                ('left', X'61'), ('left', X'63'), ('right', X'62'), ('merge', X'63');
+                ('left', X'61'), ('left', X'62'), ('left', X'63'),
+                ('right', X'61'), ('right', X'62'), ('right', X'64'),
+                ('merge', X'61'), ('merge', X'62'), ('merge', X'63');
         ")?;
         let graph = store::reachable(&db, "merge")?;
         let mut history = TouchHistory::new(&graph);
-        for rev in ["root", "left", "merge", "right", "root", "merge"] {
+        for (rev, seed) in [
+            ("root", Some("a")),
+            ("left", Some("b")),
+            ("merge", Some("a")),
+            ("right", Some("b")),
+            ("right", None),
+            ("root", Some("a")),
+            ("merge", Some("b")),
+        ] {
+            let seed = seed.map(str::as_bytes);
             history.select(&db, rev)?;
-            for seed in [
-                Some(b"a".as_slice()),
-                None,
-                Some(b"b".as_slice()),
-                Some(b"a".as_slice()),
-            ] {
-                let mut actual = history.signals(seed);
-                actual.sort();
-                let mut expected = live_touches(&db, rev, seed)?;
-                expected.sort();
-                assert_eq!(actual, expected, "{rev} {seed:?}");
-            }
+            let mut actual = history.signals(seed);
+            actual.sort();
+            let mut expected = live_touches(&db, rev, seed)?;
+            expected.sort();
+            assert_eq!(actual, expected, "{rev} {seed:?}");
         }
         // One indexed read per distinct commit across advances, rewinds and merges.
         assert_eq!(
