@@ -96,3 +96,81 @@ fn current_directory_prefix_preserves_the_full_path_match() -> Result<()> {
     assert_eq!(f.locate(&f.repo, "./src/core.rs")?, plain);
     Ok(())
 }
+
+#[test]
+fn offline_sparse_lookup_preserves_the_complete_index_until_expansion() -> Result<()> {
+    let f = Fixture::new()?;
+    f.git(&["config", "uploadpack.allowFilter", "true"], 1)?;
+    f.write("src/main", b"iris")?;
+    f.commit(1, "Initial parser")?;
+    let root = f.git(&["rev-parse", "HEAD"], 1)?;
+    f.write("docs/guide", b"nebula")?;
+    f.commit(2, "Document the parser")?;
+    f.write("src/main", b"iris syntax")?;
+    f.commit(3, "Repair iris processing")?;
+    let tip = f.git(&["rev-parse", "HEAD"], 3)?;
+    let excluded = f.git(&["rev-parse", "HEAD:docs/guide"], 3)?;
+
+    let remote = format!("file://{}", f.repo.display());
+    let clone = f.repo.with_file_name("partial");
+    let path = clone.to_str().unwrap();
+    f.git(
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            &remote,
+            path,
+        ],
+        3,
+    )?;
+    let git = |args: &[&str]| {
+        let mut command = vec!["-C", path];
+        command.extend_from_slice(args);
+        f.git(&command, 3)
+    };
+    git(&["sparse-checkout", "set", "--cone", "src"])?;
+    git(&["checkout", "--detach", &root])?;
+    git(&["checkout", "--detach", &tip])?;
+    git(&["remote", "set-url", "origin", "../offline"])?;
+    assert!(!clone.join("docs/guide").exists());
+    assert!(git(&["--no-lazy-fetch", "cat-file", "-e", &excluded]).is_err());
+    let cold = f.locate(&clone, "iris")?;
+    assert_eq!(cold, [("src/main".to_owned(), 2.0 / 61.0)]);
+
+    git(&["checkout", "--detach", &root])?;
+    f.locate(&clone, "iris")?;
+    let db = f.db()?;
+    let indexed = || {
+        db.query_row("SELECT revision FROM index_state", [], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    assert_eq!(indexed()?, root);
+
+    git(&["checkout", "--detach", &tip])?;
+    assert_eq!(f.locate(&clone, "iris")?, cold);
+    assert_eq!(indexed()?, root);
+    let cached: String = db.query_row("SELECT content FROM file_fts", [], |r| r.get(0))?;
+    assert_eq!(cached, "iris");
+    assert!(
+        f.scry(&clone, &["benchmark"])
+            .unwrap_err()
+            .to_string()
+            .contains(&excluded)
+    );
+
+    git(&["remote", "set-url", "origin", &remote])?;
+    git(&["sparse-checkout", "add", "docs"])?;
+    git(&["remote", "set-url", "origin", "../offline"])?;
+    assert_eq!(git(&["rev-parse", "HEAD"])?, tip);
+    let paths = f.locate(&clone, "nebula")?;
+    assert_eq!(paths[0].0, "docs/guide");
+    assert_eq!(paths.len(), 2);
+    assert_eq!(indexed()?, tip);
+    assert!(
+        f.scry(&clone, &["benchmark"])?
+            .contains("Git-message cases: 1")
+    );
+    Ok(())
+}

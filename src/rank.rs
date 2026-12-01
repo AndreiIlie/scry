@@ -50,7 +50,7 @@ impl<'a> BenchmarkRanker<'a> {
         delta: Option<TreeDelta<'_>>,
     ) -> Result<Vec<RankedPath>> {
         let tx = self.index.transaction()?;
-        index::refresh(&tx, self.repo, revision, delta)?;
+        index::refresh(&tx, self.repo, revision, delta, None)?;
         self.touches.select(self.history, revision)?;
         let result = score(&tx, query, |seed| Ok(self.touches.signals(seed)))?;
         tx.commit()?;
@@ -67,13 +67,18 @@ pub fn live(
     query: &str,
 ) -> Result<Vec<RankedPath>> {
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    index::refresh(&tx, repo, head, None)?;
+    let changes = repo.worktree_changes(head)?;
+    let complete = index::refresh(&tx, repo, head, None, Some(&changes))?;
     let mut overlay = tx.savepoint()?;
-    index::overlay(&overlay, repo, head)?;
+    index::overlay(&overlay, changes)?;
     let result = score(&overlay, query, |seed| live_touches(&overlay, head, seed))?;
     overlay.rollback()?;
     overlay.commit()?; // RELEASE the rolled-back savepoint.
-    tx.commit()?;
+    if complete {
+        tx.commit()?;
+    } else {
+        tx.rollback()?;
+    }
     Ok(result)
 }
 

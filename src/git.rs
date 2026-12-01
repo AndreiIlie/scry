@@ -16,6 +16,8 @@ pub struct Repository {
     common_dir: PathBuf,
 }
 
+pub type WorktreeChanges = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 #[derive(Debug)]
 pub struct Commit {
     pub hash: String,
@@ -268,7 +270,7 @@ impl Repository {
     pub(crate) fn read_blobs<'a>(
         &self,
         entries: impl Iterator<Item = &'a Entry>,
-        mut visit: impl FnMut(&Entry, &[u8]) -> Result<()>,
+        mut visit: impl FnMut(&Entry, Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
         let mut entries = entries.peekable();
         if entries.peek().is_none() {
@@ -291,8 +293,14 @@ impl Repository {
                 header.clear();
                 output.read_line(&mut header)?;
                 let mut fields = header.split_whitespace();
+                let oid = fields.next();
+                let kind = fields.next();
+                if oid == Some(entry.oid.as_str()) && kind == Some("missing") {
+                    visit(entry, None)?;
+                    continue;
+                }
                 ensure!(
-                    fields.next() == Some(&entry.oid) && fields.next() == Some("blob"),
+                    oid == Some(entry.oid.as_str()) && kind == Some("blob"),
                     "expected blob {}, git returned {}",
                     entry.oid,
                     header.trim_end()
@@ -303,7 +311,7 @@ impl Repository {
                 let mut end = [0];
                 output.read_exact(&mut end)?;
                 ensure!(end == [b'\n'], "invalid Git blob terminator");
-                visit(entry, &body)?;
+                visit(entry, Some(&body))?;
             }
             Ok(())
         })();
@@ -434,7 +442,7 @@ impl Repository {
     }
 
     /// Current disk bytes for changed paths. None removes a path from the committed view.
-    pub fn worktree_changes(&self, head: &str) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+    pub fn worktree_changes(&self, head: &str) -> Result<WorktreeChanges> {
         let diff = self.git.run(&[
             "diff",
             "--name-status",

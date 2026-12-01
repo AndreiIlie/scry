@@ -1,16 +1,17 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::git::{Repository, TreeDelta};
+use crate::git::{Repository, TreeDelta, WorktreeChanges};
 
-/// The caller holds a transaction across refresh and scoring. Benchmark callers
-/// supply their own index connection, separate from the live database.
+/// Returns false when a missing blob is covered by the working-tree overlay.
+/// That view can be scored, then the caller must roll back the incomplete refresh.
 pub(super) fn refresh(
     db: &Connection,
     repo: &Repository,
     revision: &str,
     delta: Option<TreeDelta<'_>>,
-) -> Result<()> {
+    worktree: Option<&WorktreeChanges>,
+) -> Result<bool> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS files (
              id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE, blob TEXT
@@ -26,7 +27,7 @@ pub(super) fn refresh(
         })
         .optional()?;
     if previous.as_deref() == Some(revision) {
-        return Ok(());
+        return Ok(true);
     }
 
     let fetched;
@@ -54,18 +55,31 @@ pub(super) fn refresh(
         .iter()
         .filter_map(|change| change.new.as_ref())
         .filter(|entry| entry.is_blob);
+    let mut complete = true;
     repo.read_blobs(blobs, |entry, contents| {
-        insert(db, &entry.path, Some(&entry.oid), contents)
+        if let Some(contents) = contents {
+            return insert(db, &entry.path, Some(&entry.oid), contents);
+        }
+        ensure!(
+            worktree.is_some_and(|paths| paths.contains_key(&entry.path)),
+            "missing Git blob {} for {}",
+            entry.oid,
+            String::from_utf8_lossy(&entry.path)
+        );
+        complete = false;
+        Ok(())
     })?;
-    db.execute(
-        "INSERT OR REPLACE INTO index_state(id, revision) VALUES (1, ?)",
-        [revision],
-    )?;
-    Ok(())
+    if complete {
+        db.execute(
+            "INSERT OR REPLACE INTO index_state(id, revision) VALUES (1, ?)",
+            [revision],
+        )?;
+    }
+    Ok(complete)
 }
 
-pub(super) fn overlay(db: &Connection, repo: &Repository, head: &str) -> Result<()> {
-    for (path, contents) in repo.worktree_changes(head)? {
+pub(super) fn overlay(db: &Connection, changes: WorktreeChanges) -> Result<()> {
+    for (path, contents) in changes {
         remove(db, &path)?;
         if let Some(contents) = contents {
             insert(db, &path, None, &contents)?;
