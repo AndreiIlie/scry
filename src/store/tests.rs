@@ -92,7 +92,12 @@ fn cached_ancestry_follows_the_pinned_branch_and_keeps_parent_order() -> Result<
         .query_map([&merged], |r| r.get::<_, Vec<u8>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(touched, [b"one".as_slice(), b"renamed"]);
-    assert_eq!(repo.blob(&repo.tree(&root)?[0].oid)?, b"first\n");
+    let mut blobs = Vec::new();
+    repo.read_blobs(repo.tree(&root)?.iter(), |_, contents| {
+        blobs.push(contents.context("missing fixture blob")?.to_vec());
+        Ok(())
+    })?;
+    assert_eq!(blobs, [b"first\n"]);
     // Even the Git objects can go offline once this ancestry has been mined.
     fs::rename(dir.join(".git"), dir.join("offline"))?;
     let before = db.total_changes();

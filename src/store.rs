@@ -49,6 +49,26 @@ fn cached(db: &Connection, hash: &str) -> Result<bool> {
         .query_row([hash], |row| row.get(0))?)
 }
 
+fn needs_revision_walk(
+    db: &Connection,
+    tip: &str,
+    shallow: &HashSet<String>,
+    stored: &HashSet<String>,
+) -> Result<bool> {
+    let mut contains = ancestry_query(db, "SELECT EXISTS(SELECT 1 FROM ancestry WHERE hash = ?2)")?;
+    for root in stored.symmetric_difference(shallow) {
+        // Only a previously mined boundary change can invalidate a cached walk.
+        // An unmined tip can lead into any of the affected cached branches.
+        if cached(db, root)?
+            && (!cached(db, tip)?
+                || contains.query_row([tip, root], |row| row.get::<_, bool>(0))?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A cached commit and its entire ancestry become visible together.
 pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -59,8 +79,8 @@ pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
         .collect::<rusqlite::Result<HashSet<_>>>()?;
     // A cached descendant can span a boundary that has since moved. Consult
     // Git's walk on that transition, retaining the rows for unaffected commits.
-    let boundary_changed = stored != shallow;
-    let mut pending = if boundary_changed {
+    let rewalk = needs_revision_walk(&tx, tip, &shallow, &stored)?;
+    let mut pending = if rewalk {
         repo.revision_list(tip)?
     } else {
         vec![tip.to_owned()]
@@ -68,7 +88,7 @@ pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
     while let Some(hash) = pending.pop() {
         let is_shallow = shallow.contains(&hash);
         if cached(&tx, &hash)? {
-            if is_shallow == stored.contains(&hash) {
+            if !rewalk || is_shallow == stored.contains(&hash) {
                 continue;
             }
             tx.execute("DELETE FROM commit_paths WHERE commit_hash = ?", [&hash])?;
@@ -96,7 +116,7 @@ pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
         )?;
         for (position, parent) in (0_i64..).zip(commit.parents) {
             parents.execute(params![hash, position, parent])?;
-            if !boundary_changed {
+            if !rewalk {
                 pending.push(parent);
             }
         }

@@ -262,10 +262,6 @@ impl Repository {
             .collect()
     }
 
-    pub fn blob(&self, oid: &str) -> Result<Vec<u8>> {
-        self.git.run(&["cat-file", "blob", oid])
-    }
-
     /// Stream one exact-length response at a time, keeping at most one blob in memory.
     pub(crate) fn read_blobs<'a>(
         &self,
@@ -348,16 +344,6 @@ impl Repository {
 
     /// Compare complete trees, including across branches. None denotes the empty tree.
     pub fn changes(&self, base: Option<&str>, tip: &str) -> Result<Vec<Change>> {
-        let Some(base) = base else {
-            return Ok(self
-                .tree(tip)?
-                .into_iter()
-                .map(|entry| Change {
-                    old: None,
-                    new: Some(entry),
-                })
-                .collect());
-        };
         self.compare_trees(base, tip, true)
     }
 
@@ -374,7 +360,7 @@ impl Repository {
             return Ok(None);
         }
         if touched_paths > limit {
-            let unpaired = self.compare_trees(base, tip, false)?;
+            let unpaired = self.compare_trees(Some(base), tip, false)?;
             let added = unpaired
                 .iter()
                 .filter(|change| change.old.is_none())
@@ -387,11 +373,26 @@ impl Repository {
                 return Ok(None);
             }
         }
-        let changes = self.compare_trees(base, tip, true)?;
+        let changes = self.changes(Some(base), tip)?;
         Ok((changes.len() <= limit).then_some(changes))
     }
 
-    fn compare_trees(&self, base: &str, tip: &str, renames: bool) -> Result<Vec<Change>> {
+    pub(crate) fn compare_trees(
+        &self,
+        base: Option<&str>,
+        tip: &str,
+        renames: bool,
+    ) -> Result<Vec<Change>> {
+        let Some(base) = base else {
+            return Ok(self
+                .tree(tip)?
+                .into_iter()
+                .map(|entry| Change {
+                    old: None,
+                    new: Some(entry),
+                })
+                .collect());
+        };
         let out = self.git.run(&[
             "diff-tree",
             "-r",
@@ -488,7 +489,15 @@ impl Repository {
     }
 
     fn disk_blob(&self, name: &[u8]) -> Result<Option<Vec<u8>>> {
-        let path = self.git.root.join(path_from_git(name)?);
+        let mut path = self.git.root.clone();
+        let mut components = path_from_git(name)?.iter().peekable();
+        while let Some(component) = components.next() {
+            path.push(component);
+            // An omitted sparse directory can be replaced by a symlink.
+            if components.peek().is_some() && path.is_symlink() {
+                return Ok(None);
+            }
+        }
         let file_type = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata.file_type(),
             Err(error)
@@ -501,16 +510,6 @@ impl Repository {
             }
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        // A symlink can replace an omitted sparse directory. Only the link
-        // itself belongs to the worktree, even if its target contains this path.
-        if path
-            .ancestors()
-            .skip(1)
-            .take_while(|p| *p != self.git.root)
-            .any(Path::is_symlink)
-        {
-            return Ok(None);
-        }
         if file_type.is_symlink() {
             return Ok(Some(
                 fs::read_link(path)?.as_os_str().as_encoded_bytes().to_vec(),
