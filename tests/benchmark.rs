@@ -205,11 +205,29 @@ fn review_fields_in_an_empty_subject_are_trivial() -> Result<()> {
         &f.benchmark()?,
         &[("Git-message cases", 0), ("trivial commit message", 3)],
     );
+    let cc = "Cc: Reader <reader@example.invalid>";
+    let reviewed = "Reviewed-by: A Reviewer <reviewer@example.invalid>";
+    let change_id = "Change-Id: I0123456789abcdef0123456789abcdef01234567";
+    let mut scores = Vec::new();
+    for (day, trailers) in [
+        (5, &[cc, reviewed][..]),
+        (6, &[reviewed, cc]),
+        (7, &[change_id]),
+    ] {
+        f.write("parser", &[day])?;
+        let mut args = vec!["commit", "-a", "--allow-empty-message", "-m", ""];
+        for trailer in trailers {
+            args.extend(["--trailer", trailer]);
+        }
+        f.git(&args, day)?;
+        scores.push(field(&f.benchmark()?, "Git-message cases").parse::<usize>()?);
+    }
+    assert_eq!(scores, [0, 0, 0]);
     f.write("parser", b"handle empty input")?;
-    f.commit(5, "parser: handle empty input\n\nReviewed-by: A Reviewer")?;
+    f.commit(8, "parser: handle empty input\n\nReviewed-by: A Reviewer")?;
     assert_counts(
         &f.benchmark()?,
-        &[("Git-message cases", 1), ("trivial commit message", 3)],
+        &[("Git-message cases", 1), ("trivial commit message", 6)],
     );
     Ok(())
 }

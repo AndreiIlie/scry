@@ -238,14 +238,18 @@ impl Repository {
                 .trim_end();
         }
         // Git treats the first paragraph as a subject even when --trailer supplied
-        // the entire message. A hyphenated field can open a review block, while
-        // an ordinary scoped subject such as "parser: handle empty input" is prose.
+        // the entire message. Require a block of fields with a recognizable
+        // review marker anywhere in it. A colon alone can introduce a subject.
         static REVIEW_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?im)^(?:[a-z0-9-]+-by|review(?:ed)?-[a-z0-9-]+)[ \t]*:").unwrap()
+            Regex::new(concat!(
+                r"(?im)^(?:(?:[a-z0-9-]+-by|review(?:ed)?-[a-z0-9-]+)[ \t]*:",
+                r"|change-id[ \t]*:[ \t]*I[0-9a-f]{40}[ \t]*\r?$)"
+            ))
+            .unwrap()
         });
         static TRAILER_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
-                r"\A[[:alnum:]]+(?:-[[:alnum:]]+)+[ \t]*:[^\n]*",
+                r"\A[[:alnum:]-]+[ \t]*:[^\n]*",
                 r"(?:\n(?:[[:alnum:]-]+[ \t]*:|[ \t])[^\n]*)*\z"
             ))
             .unwrap()
