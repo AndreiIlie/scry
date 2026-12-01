@@ -17,40 +17,43 @@ struct Node<'a> {
 
 type Touch = (i64, usize);
 
-struct CoChanges {
-    // A bulk commit (often the initial tree) can touch every seed. Its one
-    // vote per path is already recorded in by_path, so share that membership.
-    widest: Touch,
-    other_counts: HashMap<Vec<u8>, i64>,
+// Bound the number of partner counters updated for each touched leading path.
+// Larger commits contribute the same vote through their shared membership sets.
+const MAX_PAIRED_PATHS: usize = 32;
+
+#[derive(Default)]
+struct PathHistory {
+    small: BTreeSet<Touch>,
+    bulk: BTreeSet<Touch>,
 }
 
-impl CoChanges {
-    fn new(commits: &BTreeSet<Touch>, nodes: &[Node<'_>]) -> Self {
-        let widest = *commits
-            .iter()
-            .max_by_key(|(_, i)| nodes[*i].paths.as_ref().unwrap().len())
-            .unwrap();
-        let mut other_counts = HashMap::new();
-        for &touch in commits {
-            if touch != widest {
-                update_counts(
-                    &mut other_counts,
-                    nodes[touch.1].paths.as_ref().unwrap(),
-                    true,
-                );
-            }
-        }
-        Self {
-            widest,
-            other_counts,
+impl PathHistory {
+    fn touches_mut(&mut self, bulk: bool) -> &mut BTreeSet<Touch> {
+        if bulk {
+            &mut self.bulk
+        } else {
+            &mut self.small
         }
     }
 
-    fn count(&self, path: &[u8], commits: &BTreeSet<Touch>) -> i64 {
-        self.other_counts.get(path).copied().unwrap_or(0)
-            + i64::from(commits.contains(&self.widest))
+    fn latest(&self) -> Option<&Touch> {
+        self.small.last().max(self.bulk.last())
+    }
+
+    fn shared_bulk(&self, seed: &Self, active_bulk: usize) -> i64 {
+        // A path present in every reachable bulk commit shares all the other path's bulk touches.
+        let count = if seed.bulk.len() == active_bulk {
+            self.bulk.len()
+        } else if self.bulk.len() == active_bulk {
+            seed.bulk.len()
+        } else {
+            self.bulk.intersection(&seed.bulk).count()
+        };
+        count as i64
     }
 }
+
+type Counts = HashMap<Vec<u8>, i64>;
 
 /// Derived from store::reachable's mined graph, including its shallow boundaries.
 /// Touch rows enter the cache only when ranking a revision that can reach them.
@@ -58,8 +61,9 @@ pub(super) struct TouchHistory<'a> {
     nodes: Vec<Node<'a>>,
     by_hash: HashMap<&'a str, usize>,
     current: Option<usize>,
-    by_path: HashMap<Vec<u8>, BTreeSet<Touch>>,
-    by_seed: HashMap<Vec<u8>, CoChanges>,
+    by_path: HashMap<Vec<u8>, PathHistory>,
+    small_by_seed: HashMap<Vec<u8>, Counts>,
+    active_bulk: usize,
 }
 
 impl<'a> TouchHistory<'a> {
@@ -80,7 +84,8 @@ impl<'a> TouchHistory<'a> {
                 .collect(),
             current: None,
             by_path: HashMap::new(),
-            by_seed: HashMap::new(),
+            small_by_seed: HashMap::new(),
+            active_bulk: 0,
         }
     }
 
@@ -126,18 +131,28 @@ impl<'a> TouchHistory<'a> {
             }
             let paths = node.paths.as_ref().unwrap();
             let stamp = (node.commit.committed_at, i);
+            let bulk = paths.len() > MAX_PAIRED_PATHS;
+            if bulk {
+                if add {
+                    self.active_bulk += 1;
+                } else {
+                    self.active_bulk -= 1;
+                }
+            }
             for path in paths {
-                if let Some(shared) = self.by_seed.get_mut(path)
-                    && stamp != shared.widest
-                {
-                    update_counts(&mut shared.other_counts, paths, add);
+                if !bulk && let Some(counts) = self.small_by_seed.get_mut(path) {
+                    update_counts(counts, paths, add);
                 }
                 if add {
-                    self.by_path.entry(path.clone()).or_default().insert(stamp);
+                    self.by_path
+                        .entry(path.clone())
+                        .or_default()
+                        .touches_mut(bulk)
+                        .insert(stamp);
                 } else {
                     let touches = self.by_path.get_mut(path).unwrap();
-                    touches.remove(&stamp);
-                    if touches.is_empty() {
+                    touches.touches_mut(bulk).remove(&stamp);
+                    if touches.latest().is_none() {
                         self.by_path.remove(path);
                     }
                 }
@@ -155,22 +170,25 @@ impl<'a> TouchHistory<'a> {
     }
 
     pub fn signals(&mut self, seed: Option<&[u8]>) -> Vec<PathTouch> {
-        let shared = seed.and_then(|path| -> Option<&CoChanges> {
-            let commits = self.by_path.get(path)?;
-            Some(
-                self.by_seed
-                    .entry(path.to_vec())
-                    .or_insert_with(|| CoChanges::new(commits, &self.nodes)),
-            )
+        let shared = seed.and_then(|path| -> Option<(&PathHistory, &Counts)> {
+            let history = self.by_path.get(path)?;
+            let counts = self.small_by_seed.entry(path.to_vec()).or_insert_with(|| {
+                let mut counts = Counts::new();
+                for &(_, i) in &history.small {
+                    update_counts(&mut counts, self.nodes[i].paths.as_ref().unwrap(), true);
+                }
+                counts
+            });
+            Some((history, counts))
         });
         self.by_path
             .iter()
-            .map(|(path, commits)| {
-                (
-                    path.clone(),
-                    commits.last().unwrap().0,
-                    shared.map_or(0, |counts| counts.count(path, commits)),
-                )
+            .map(|(path, history)| {
+                let count = shared.map_or(0, |(seed, counts)| {
+                    counts.get(path).copied().unwrap_or(0)
+                        + history.shared_bulk(seed, self.active_bulk)
+                });
+                (path.clone(), history.latest().unwrap().0, count)
             })
             .collect()
     }
@@ -203,20 +221,32 @@ mod tests {
             CREATE TABLE commits(hash TEXT PRIMARY KEY, committed_at INTEGER, message TEXT);
             CREATE TABLE commit_parents(commit_hash TEXT, position INTEGER, parent_hash TEXT);
             CREATE TABLE commit_paths(commit_hash TEXT, path BLOB, PRIMARY KEY(commit_hash,path));
-            INSERT INTO commits VALUES ('root', 4, ''), ('left', 2, ''), ('right', 5, ''), ('merge', 1, '');
+            INSERT INTO commits VALUES ('root', 4, ''), ('left', 2, ''), ('right', 5, ''),
+                ('merge', 1, ''), ('tip', 6, '');
             INSERT INTO commit_parents VALUES ('left', 0, 'root'), ('right', 0, 'root'),
-                ('merge', 0, 'left'), ('merge', 1, 'right');
-            INSERT INTO commit_paths VALUES ('root', X'61'), ('root', X'62'),
-                ('left', X'61'), ('left', X'62'), ('left', X'63'),
-                ('right', X'61'), ('right', X'62'), ('right', X'64'),
-                ('merge', X'61'), ('merge', X'62'), ('merge', X'63');
+                ('merge', 0, 'left'), ('merge', 1, 'right'), ('tip', 0, 'merge');
+            INSERT INTO commit_paths VALUES ('root', X'61'), ('root', X'62'), ('root', X'63'), ('root', X'64'),
+                ('left', X'61'), ('left', X'63'), ('right', X'62'), ('right', X'64'),
+                ('merge', X'61'), ('merge', X'63'), ('tip', X'62'), ('tip', X'64');
         ")?;
-        let graph = store::reachable(&db, "merge")?;
+        // Three overlapping bulk commits and two small commits with different partners.
+        for hash in ["root", "right", "merge"] {
+            for i in 0..MAX_PAIRED_PATHS {
+                db.execute(
+                    "INSERT INTO commit_paths VALUES (?, ?)",
+                    rusqlite::params![hash, format!("file-{i}").as_bytes()],
+                )?;
+            }
+        }
+        let graph = store::reachable(&db, "tip")?;
         let mut history = TouchHistory::new(&graph);
         for (rev, seed) in [
             ("root", Some("a")),
-            ("left", Some("b")),
+            ("root", Some("b")),
+            ("left", Some("a")),
             ("merge", Some("a")),
+            ("merge", Some("b")),
+            ("tip", Some("b")),
             ("right", Some("b")),
             ("right", None),
             ("root", Some("a")),
@@ -229,12 +259,26 @@ mod tests {
             let mut expected = live_touches(&db, rev, seed)?;
             expected.sort();
             assert_eq!(actual, expected, "{rev} {seed:?}");
+            if rev == "merge" {
+                let partners: Vec<_> = actual
+                    .iter()
+                    .filter(|(p, _, _)| p == b"c" || p == b"d")
+                    .map(|(_, _, count)| *count)
+                    .collect();
+                assert_eq!(partners, if seed == Some(b"a") { [3, 1] } else { [1, 2] });
+            }
+            assert!(
+                history
+                    .small_by_seed
+                    .values()
+                    .all(|counts| counts.len() <= 2)
+            );
         }
         // One indexed read per distinct commit across advances, rewinds and merges.
         assert_eq!(
             db.prepare_cached(COMMIT_PATHS)?
                 .get_status(StatementStatus::Run),
-            4
+            5
         );
         Ok(())
     }
