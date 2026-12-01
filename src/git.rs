@@ -5,9 +5,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str,
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 
 #[derive(Debug)]
 pub struct Repository {
@@ -215,31 +217,43 @@ impl Repository {
 
     /// Ask Git for its terminal trailer block, including continuation lines.
     pub fn message_without_trailers<'a>(&self, commit: &'a Commit) -> Result<&'a str> {
-        let message = commit.message.trim_end();
-        // With an empty subject, Git presents the sign-off itself as the subject.
-        if message.trim_start().lines().all(|line| {
-            line.split_once(':')
-                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("Signed-off-by"))
-        }) {
+        let mut message = commit.message.trim();
+        if message.contains('\n') {
+            let trailers = self.git.run(&[
+                "log",
+                "-1",
+                "--no-patch",
+                "--no-notes",
+                "--no-decorate",
+                "--no-show-signature",
+                "--encoding=UTF-8",
+                "--format=format:%(trailers)",
+                &commit.hash,
+                "--",
+            ])?;
+            let trailers = String::from_utf8_lossy(&trailers);
+            message = message
+                .strip_suffix(trailers.trim_end())
+                .unwrap_or(message)
+                .trim_end();
+        }
+        // Git treats the first paragraph as a subject even when --trailer supplied
+        // the entire message. A hyphenated field can open a review block, while
+        // an ordinary scoped subject such as "parser: handle empty input" is prose.
+        static REVIEW_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?im)^(?:[a-z0-9-]+-by|review(?:ed)?-[a-z0-9-]+)[ \t]*:").unwrap()
+        });
+        static TRAILER_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"\A[[:alnum:]]+(?:-[[:alnum:]]+)+[ \t]*:[^\n]*",
+                r"(?:\n(?:[[:alnum:]-]+[ \t]*:|[ \t])[^\n]*)*\z"
+            ))
+            .unwrap()
+        });
+        if REVIEW_FIELD.is_match(message) && TRAILER_BLOCK.is_match(message) {
             return Ok("");
         }
-        if !message.contains('\n') {
-            return Ok(message);
-        }
-        let trailers = self.git.run(&[
-            "log",
-            "-1",
-            "--no-patch",
-            "--no-notes",
-            "--no-decorate",
-            "--no-show-signature",
-            "--encoding=UTF-8",
-            "--format=format:%(trailers)",
-            &commit.hash,
-            "--",
-        ])?;
-        let trailers = String::from_utf8_lossy(&trailers);
-        Ok(message.strip_suffix(trailers.trim_end()).unwrap_or(message))
+        Ok(message)
     }
 
     pub fn tree(&self, tip: &str) -> Result<Vec<Entry>> {

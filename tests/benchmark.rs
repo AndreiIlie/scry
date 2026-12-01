@@ -186,6 +186,35 @@ fn dirty_future_and_backdated_history_preserve_clean_parent_scores() -> Result<(
 }
 
 #[test]
+fn review_fields_in_an_empty_subject_are_trivial() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("parser", b"initial")?;
+    f.commit(1, "Initial parser")?;
+    for (day, message) in [
+        (2, "Reviewed-by: A Reviewer"),
+        (3, "Signed-off-by: Author\nReviewed-by: A Reviewer"),
+        (
+            4,
+            "Change-Id: I42\nTested-by: Tester\n <test@example.invalid>",
+        ),
+    ] {
+        f.write("parser", &[day])?;
+        f.commit(day, message)?;
+    }
+    assert_counts(
+        &f.benchmark()?,
+        &[("Git-message cases", 0), ("trivial commit message", 3)],
+    );
+    f.write("parser", b"handle empty input")?;
+    f.commit(5, "parser: handle empty input\n\nReviewed-by: A Reviewer")?;
+    assert_counts(
+        &f.benchmark()?,
+        &[("Git-message cases", 1), ("trivial commit message", 3)],
+    );
+    Ok(())
+}
+
+#[test]
 fn first_hit_beyond_ten_contributes_only_to_reciprocal_rank() -> Result<()> {
     let f = Fixture::new()?;
     for n in 0..12 {
