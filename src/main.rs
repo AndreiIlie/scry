@@ -17,8 +17,8 @@ use clap::{Parser, Subcommand};
 #[command(version, about)]
 struct Cli {
     /// Select a Git working tree.
-    #[arg(long, global = true, default_value = ".", value_name = "PATH")]
-    repo: PathBuf,
+    #[arg(long, global = true, value_name = "PATH")]
+    repo: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -35,7 +35,10 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let repo = git::Repository::open(&cli.repo)?;
+    let repo = match cli.repo {
+        Some(path) => git::Repository::open(&path)?,
+        None => git::Repository::current()?,
+    };
     let mut db = store::open(&repo)?;
     match cli.command {
         Command::Import { file } => history::import(&mut db, &file),

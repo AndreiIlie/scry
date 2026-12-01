@@ -1,4 +1,4 @@
-use std::{env, fs, path::Path};
+use std::{collections::HashSet, env, fs, path::Path};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -32,6 +32,9 @@ fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS commit_paths (
              commit_hash TEXT NOT NULL, path BLOB NOT NULL,
              PRIMARY KEY (commit_hash, path)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS shallow_roots (
+             hash TEXT PRIMARY KEY
          ) WITHOUT ROWID;",
     )?;
     db.execute_batch(crate::history::SCHEMA)?;
@@ -46,48 +49,79 @@ fn cached(db: &Connection, hash: &str) -> Result<bool> {
 
 /// A cached commit and its entire ancestry become visible together.
 pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
-    if cached(db, tip)? {
-        return Ok(());
-    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut pending = vec![tip.to_owned()];
+    let shallow = repo.shallow_roots()?;
+    let stored = tx
+        .prepare("SELECT hash FROM shallow_roots")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    // A cached descendant can span a boundary that has since moved. Consult
+    // Git's walk on that transition, retaining the rows for unaffected commits.
+    let boundary_changed = stored != shallow;
+    let mut pending = if boundary_changed {
+        repo.revision_list(tip)?
+    } else {
+        vec![tip.to_owned()]
+    };
     while let Some(hash) = pending.pop() {
+        let is_shallow = shallow.contains(&hash);
         if cached(&tx, &hash)? {
-            continue;
+            if is_shallow == stored.contains(&hash) {
+                continue;
+            }
+            tx.execute("DELETE FROM commit_paths WHERE commit_hash = ?", [&hash])?;
+            tx.execute("DELETE FROM commit_parents WHERE commit_hash = ?", [&hash])?;
+            tx.execute("DELETE FROM shallow_roots WHERE hash = ?", [&hash])?;
         }
-        let commit = repo.commit(&hash)?;
-        let changes = repo.changes(commit.parents.first().map(String::as_str), &hash)?;
-        tx.prepare_cached("INSERT INTO commits(hash, committed_at, message) VALUES (?, ?, ?)")?
-            .execute(params![hash, commit.committed_at, commit.message])?;
+        let mut commit = repo.commit(&hash)?;
+        if is_shallow {
+            commit.parents.clear();
+            tx.execute("INSERT INTO shallow_roots(hash) VALUES (?)", [&hash])?;
+        }
+        let touched = repo.touched_paths(commit.parents.first().map(String::as_str), &hash)?;
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO commits(hash, committed_at, message) VALUES (?, ?, ?)",
+        )?
+        .execute(params![hash, commit.committed_at, commit.message])?;
         let mut paths = tx.prepare_cached(
             "INSERT OR IGNORE INTO commit_paths(commit_hash, path) VALUES (?, ?)",
         )?;
-        for change in changes {
-            for entry in change.old.into_iter().chain(change.new) {
-                paths.execute(params![hash, entry.path])?;
-            }
+        for path in touched {
+            paths.execute(params![hash, path])?;
         }
         let mut parents = tx.prepare_cached(
             "INSERT INTO commit_parents(commit_hash, position, parent_hash) VALUES (?, ?, ?)",
         )?;
         for (position, parent) in (0_i64..).zip(commit.parents) {
             parents.execute(params![hash, position, parent])?;
-            pending.push(parent);
+            if !boundary_changed {
+                pending.push(parent);
+            }
         }
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Read only commits reachable from this mined revision, including the revision itself.
-pub fn reachable(db: &Connection, tip: &str) -> Result<Vec<Commit>> {
-    let mut stmt = db.prepare(
+/// Bind ?1 to the mined revision. Both selection and scoring use this inclusive walk.
+pub(crate) fn ancestry_query<'a>(
+    db: &'a Connection,
+    select: &str,
+) -> rusqlite::Result<rusqlite::Statement<'a>> {
+    db.prepare(&format!(
         "WITH RECURSIVE ancestry(hash) AS (
              SELECT hash FROM commits WHERE hash = ?1
              UNION
              SELECT p.parent_hash FROM commit_parents p JOIN ancestry a ON a.hash = p.commit_hash
-         )
-         SELECT c.hash, c.committed_at, c.message, p.parent_hash
+         ) {select}"
+    ))
+}
+
+/// Read only commits reachable from this mined revision, including the revision itself.
+pub fn reachable(db: &Connection, tip: &str) -> Result<Vec<Commit>> {
+    let mut stmt = ancestry_query(
+        db,
+        "SELECT c.hash, c.committed_at, c.message, p.parent_hash
          FROM ancestry a JOIN commits c ON c.hash = a.hash
          LEFT JOIN commit_parents p ON c.hash = p.commit_hash
          ORDER BY c.hash, p.position",

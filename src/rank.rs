@@ -160,12 +160,9 @@ fn score(
         .filter(|(_, score)| *score > 0.0)
         .max_by(|(pa, a), (pb, b)| a.total_cmp(b).then_with(|| pb.cmp(pa)))
         .map(|(path, _)| path);
-    let mut touches = history.prepare(
-        "WITH RECURSIVE ancestry(hash) AS (
-             SELECT ?1 UNION SELECT p.parent_hash FROM commit_parents p
-             JOIN ancestry a ON a.hash = p.commit_hash
-         )
-         SELECT t.path, max(c.committed_at), count(seed.path)
+    let mut touches = crate::store::ancestry_query(
+        history,
+        "SELECT t.path, max(c.committed_at), count(seed.path)
          FROM ancestry a JOIN commits c ON c.hash = a.hash
          JOIN commit_paths t ON t.commit_hash = a.hash
          LEFT JOIN commit_paths seed ON seed.commit_hash = a.hash AND seed.path = ?2

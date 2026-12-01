@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -10,7 +10,8 @@ use anyhow::{Context, Result, ensure};
 
 #[derive(Debug)]
 pub struct Repository {
-    root: PathBuf,
+    git: Git,
+    shallow_file: PathBuf,
     common_dir: PathBuf,
 }
 
@@ -36,26 +37,45 @@ pub struct Change {
     pub new: Option<Entry>,
 }
 
-fn git_at(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "--no-lazy-fetch",
-            "--no-replace-objects",
-            "-C",
-        ])
-        .arg(root)
-        .args(args)
-        .output()
-        .context("running git")?;
-    ensure!(
-        output.status.success(),
-        "git {} in {}: {}",
-        args[0],
-        root.display(),
-        String::from_utf8_lossy(&output.stderr).trim_end()
-    );
-    Ok(output.stdout)
+#[derive(Debug)]
+struct Git {
+    root: PathBuf,
+    clear_env: Vec<String>,
+}
+
+impl Git {
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let mut command = Command::new("git");
+        for name in &self.clear_env {
+            command.env_remove(name);
+        }
+        let output = command
+            .args([
+                "--no-optional-locks",
+                "--no-lazy-fetch",
+                "--no-replace-objects",
+                "-C",
+            ])
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .context("running git")?;
+        ensure!(
+            output.status.success(),
+            "git {} in {}: {}",
+            args[0],
+            self.root.display(),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+        Ok(output.stdout)
+    }
+
+    fn path(&self, args: &[&str]) -> Result<PathBuf> {
+        let mut query = vec!["rev-parse", "--path-format=absolute"];
+        query.extend_from_slice(args);
+        let raw = self.run(&query)?;
+        Ok(path_from_git(raw.strip_suffix(b"\n").context("missing Git path")?)?.to_owned())
+    }
 }
 
 fn path_from_git(bytes: &[u8]) -> Result<&Path> {
@@ -70,17 +90,53 @@ fn path_from_git(bytes: &[u8]) -> Result<&Path> {
     }
 }
 
-fn reported_path(root: &Path, flag: &str) -> Result<PathBuf> {
-    let raw = git_at(root, &["rev-parse", "--path-format=absolute", flag])?;
-    Ok(path_from_git(raw.strip_suffix(b"\n").context("missing Git path")?)?.canonicalize()?)
-}
-
 impl Repository {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::discover(path, true)
+    }
+
+    pub fn current() -> Result<Self> {
+        Self::discover(Path::new("."), false)
+    }
+
+    fn discover(path: &Path, explicit: bool) -> Result<Self> {
+        let mut git = Git {
+            root: path.to_owned(),
+            clear_env: Vec::new(),
+        };
+        if explicit {
+            // Git lists the repository-local environment a hook or alias can inherit.
+            git.clear_env = str::from_utf8(&git.run(&["rev-parse", "--local-env-vars"])?)?
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        }
+        let common_dir = git.path(&["--git-common-dir"])?.canonicalize()?;
+        let shallow_file = git.path(&["--git-path", "shallow"])?;
+        git.root = git.path(&["--show-toplevel"])?.canonicalize()?;
         Ok(Self {
-            root: reported_path(path, "--show-toplevel")?,
-            common_dir: reported_path(path, "--git-common-dir")?,
+            git,
+            common_dir,
+            shallow_file,
         })
+    }
+
+    pub fn shallow_roots(&self) -> Result<HashSet<String>> {
+        match fs::read_to_string(&self.shallow_file) {
+            Ok(raw) => Ok(raw.lines().map(str::to_owned).collect()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(error) => {
+                Err(error).with_context(|| format!("reading {}", self.shallow_file.display()))
+            }
+        }
+    }
+
+    pub fn revision_list(&self, tip: &str) -> Result<Vec<String>> {
+        let hashes = self.git.run(&["rev-list", tip, "--"])?;
+        Ok(str::from_utf8(&hashes)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
     }
 
     pub fn common_dir(&self) -> &Path {
@@ -88,12 +144,12 @@ impl Repository {
     }
 
     pub fn head(&self) -> Result<String> {
-        let out = git_at(&self.root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let out = self.git.run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
         Ok(str::from_utf8(&out)?.trim_end().to_owned())
     }
 
     pub fn commit(&self, hash: &str) -> Result<Commit> {
-        let raw = git_at(&self.root, &["cat-file", "commit", hash])?;
+        let raw = self.git.run(&["cat-file", "commit", hash])?;
         let end = raw
             .windows(2)
             .position(|w| w == b"\n\n")
@@ -115,22 +171,19 @@ impl Repository {
             }
         }
         let message = if encoded {
-            let out = git_at(
-                &self.root,
-                &[
-                    "log",
-                    "-1",
-                    "-z",
-                    "--no-patch",
-                    "--no-notes",
-                    "--no-decorate",
-                    "--no-show-signature",
-                    "--encoding=UTF-8",
-                    "--format=%B",
-                    hash,
-                    "--",
-                ],
-            )?;
+            let out = self.git.run(&[
+                "log",
+                "-1",
+                "-z",
+                "--no-patch",
+                "--no-notes",
+                "--no-decorate",
+                "--no-show-signature",
+                "--encoding=UTF-8",
+                "--format=%B",
+                hash,
+                "--",
+            ])?;
             String::from_utf8_lossy(
                 out.strip_suffix(&[0])
                     .context("missing message terminator")?,
@@ -153,27 +206,24 @@ impl Repository {
         if !message.contains('\n') {
             return Ok(message);
         }
-        let trailers = git_at(
-            &self.root,
-            &[
-                "log",
-                "-1",
-                "--no-patch",
-                "--no-notes",
-                "--no-decorate",
-                "--no-show-signature",
-                "--encoding=UTF-8",
-                "--format=format:%(trailers)",
-                &commit.hash,
-                "--",
-            ],
-        )?;
+        let trailers = self.git.run(&[
+            "log",
+            "-1",
+            "--no-patch",
+            "--no-notes",
+            "--no-decorate",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--format=format:%(trailers)",
+            &commit.hash,
+            "--",
+        ])?;
         let trailers = String::from_utf8_lossy(&trailers);
         Ok(message.strip_suffix(trailers.trim_end()).unwrap_or(message))
     }
 
     pub fn tree(&self, tip: &str) -> Result<Vec<Entry>> {
-        let out = git_at(&self.root, &["ls-tree", "-r", "-z", "--full-tree", tip])?;
+        let out = self.git.run(&["ls-tree", "-r", "-z", "--full-tree", tip])?;
         nul_fields(&out)
             .map(|record| {
                 let tab = record
@@ -193,7 +243,29 @@ impl Repository {
     }
 
     pub fn blob(&self, oid: &str) -> Result<Vec<u8>> {
-        git_at(&self.root, &["cat-file", "blob", oid])
+        self.git.run(&["cat-file", "blob", oid])
+    }
+
+    /// Both names of a rename count as touched. Only tree objects are needed.
+    pub fn touched_paths(&self, parent: Option<&str>, tip: &str) -> Result<Vec<Vec<u8>>> {
+        let names = match parent {
+            Some(base) => self.git.run(&[
+                "diff-tree",
+                "-r",
+                "--name-only",
+                "--no-commit-id",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "-z",
+                base,
+                tip,
+                "--",
+            ])?,
+            None => self
+                .git
+                .run(&["ls-tree", "-r", "-z", "--full-tree", "--name-only", tip])?,
+        };
+        Ok(nul_fields(&names).map(<[u8]>::to_vec).collect())
     }
 
     /// Compare complete trees, including across branches. None denotes the empty tree.
@@ -208,25 +280,22 @@ impl Repository {
                 })
                 .collect());
         };
-        let out = git_at(
-            &self.root,
-            &[
-                "diff-tree",
-                "-r",
-                "--raw",
-                "--no-abbrev",
-                "--no-commit-id",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=none",
-                "--find-renames",
-                "-l0",
-                "-z",
-                base,
-                tip,
-                "--",
-            ],
-        )?;
+        let out = self.git.run(&[
+            "diff-tree",
+            "-r",
+            "--raw",
+            "--no-abbrev",
+            "--no-commit-id",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "--find-renames",
+            "-l0",
+            "-z",
+            base,
+            tip,
+            "--",
+        ])?;
         let mut fields = nul_fields(&out);
         let mut changes = Vec::new();
         while let Some(header) = fields.next() {
@@ -258,20 +327,17 @@ impl Repository {
 
     /// Current disk bytes for changed paths. None removes a path from the committed view.
     pub fn worktree_changes(&self, head: &str) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
-        let diff = git_at(
-            &self.root,
-            &[
-                "diff",
-                "--name-status",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=none",
-                head,
-                "--",
-            ],
-        )?;
+        let diff = self.git.run(&[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            head,
+            "--",
+        ])?;
         let mut fields = nul_fields(&diff);
         let mut contents = BTreeMap::new();
         while let Some(status) = fields.next() {
@@ -283,12 +349,22 @@ impl Repository {
             };
             contents.insert(path.to_vec(), bytes);
         }
-        let others = git_at(
-            &self.root,
-            &["ls-files", "--others", "--exclude-standard", "-z", "--"],
-        )?;
-        for path in nul_fields(&others) {
-            if let Some(bytes) = self.disk_blob(path)? {
+        let files = self.git.run(&[
+            "ls-files",
+            "-t",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ])?;
+        for record in nul_fields(&files) {
+            // Sparse paths can be absent on disk without a deletion in diff.
+            if let Some(path) = record.strip_prefix(b"S ") {
+                contents.insert(path.to_vec(), self.disk_blob(path)?);
+            } else if let Some(path) = record.strip_prefix(b"? ")
+                && let Some(bytes) = self.disk_blob(path)?
+            {
                 contents.insert(path.to_vec(), Some(bytes));
             }
         }
@@ -296,7 +372,7 @@ impl Repository {
     }
 
     fn disk_blob(&self, name: &[u8]) -> Result<Option<Vec<u8>>> {
-        let path = self.root.join(path_from_git(name)?);
+        let path = self.git.root.join(path_from_git(name)?);
         let file_type = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata.file_type(),
             Err(error)
@@ -309,6 +385,16 @@ impl Repository {
             }
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
+        // A symlink can replace an omitted sparse directory. Only the link
+        // itself belongs to the worktree, even if its target contains this path.
+        if path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != self.git.root)
+            .any(Path::is_symlink)
+        {
+            return Ok(None);
+        }
         if file_type.is_symlink() {
             return Ok(Some(
                 fs::read_link(path)?.as_os_str().as_encoded_bytes().to_vec(),
