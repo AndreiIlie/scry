@@ -387,3 +387,61 @@ fn git_filters_count_renames_once_and_apply_only_to_fallback_cases() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn past_change_lookup_uses_the_parent_corpus_and_strict_link_cutoff() -> Result<()> {
+    let f = Fixture::new()?;
+    let query = "ochre teal";
+    for (path, message) in [
+        ("base", "initial"),
+        ("a", "ochre"),
+        ("b", "teal"),
+        ("x", "ochre"),
+        ("c", "update"),
+    ] {
+        f.write(path, b"plain")?;
+        f.commit(4, message)?;
+    }
+    let historical = f.git(&["rev-parse", "HEAD~3"], 4)?;
+    let parent = f.head()?;
+    let rank_of_a = || -> Result<usize> {
+        Ok(f.locate(&f.repo, query)?
+            .iter()
+            .position(|(name, _)| name == "a")
+            .unwrap()
+            + 1)
+    };
+    let clean_rank = rank_of_a()?;
+    assert_eq!(clean_rank, 2);
+
+    f.write("a", b"repaired")?;
+    f.commit(8, query)?;
+    // These descendants reverse the terms' relative frequencies. The last one's
+    // earlier timestamp warms the ranker's index past the target before the rewind.
+    for n in 0..3 {
+        f.write(&format!("extra{n}"), b"plain")?;
+        f.commit(2, "teal")?;
+    }
+    let tip = f.head()?;
+    let mut link = snapshot("#42", 8, "edited after the historical fix", &historical);
+    f.import(&[
+        json!({"kind":"issue","id":"#42","text_at":"2001-01-03T00:00:00Z","title":"teal"}),
+        link.clone(),
+        snapshot("#42", 9, "later wording", &historical),
+    ])?;
+    let report = f.benchmark()?;
+    assert_counts(&report, &[("Scored cases", 1)]);
+    assert_metrics(&report, [1.0, 1.0, 1.0 / clean_rank as f64]);
+
+    // At the parent, unrestricted link metadata supplies the positive control.
+    f.git(&["switch", "--detach", &parent], 8)?;
+    let linked_rank = rank_of_a()?;
+    assert_eq!(linked_rank, 1);
+    f.git(&["switch", "--detach", &tip], 8)?;
+    link["text_at"] = json!("2001-01-07T23:59:59.999999999Z");
+    f.import(&[link])?;
+    let report = f.benchmark()?;
+    assert_counts(&report, &[("Scored cases", 1)]);
+    assert_metrics(&report, [1.0, 1.0, 1.0 / linked_rank as f64]);
+    Ok(())
+}

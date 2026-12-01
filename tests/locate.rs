@@ -136,7 +136,7 @@ fn offline_sparse_lookup_preserves_the_complete_index_until_expansion() -> Resul
     assert!(!clone.join("docs/guide").exists());
     assert!(git(&["--no-lazy-fetch", "cat-file", "-e", &excluded]).is_err());
     let cold = f.locate(&clone, "iris")?;
-    assert_eq!(cold, [("src/main".to_owned(), 2.0 / 61.0)]);
+    assert_eq!(cold, [("src/main".to_owned(), 3.0 / 61.0)]);
 
     git(&["checkout", "--detach", &root])?;
     f.locate(&clone, "iris")?;
@@ -172,5 +172,42 @@ fn offline_sparse_lookup_preserves_the_complete_index_until_expansion() -> Resul
         f.scry(&clone, &["benchmark"])?
             .contains("Git-message cases: 1")
     );
+    Ok(())
+}
+
+#[test]
+fn historical_changes_accumulate_on_working_tree_candidates() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("b", b"one")?;
+    f.commit(4, "turbine turbine")?;
+    f.write("c", b"two")?;
+    f.commit(4, "turbine ballast")?;
+    f.write("z", b"three")?;
+    f.commit(4, "Closes #91")?;
+    let once = f.locate(&f.repo, "turbine")?;
+    assert!(score(&once, "b") > score(&once, "c"));
+    assert!(score(&once, "c") > score(&once, "z"));
+
+    f.write("c", b"four")?;
+    f.commit(4, "turbine ballast")?;
+    let twice = f.locate(&f.repo, "turbine")?;
+    assert!(score(&twice, "c") > score(&twice, "b"));
+
+    let before = f.locate(&f.repo, "isotope")?;
+    let history = f.repo.with_file_name("history.jsonl");
+    fs::write(
+        &history,
+        r##"{"kind":"pr","id":"#91","text_at":"2001-01-03T00:00:00Z","title":"","body":"isotope"}"##,
+    )?;
+    f.scry(&f.repo, &["import", history.to_str().unwrap()])?;
+    let after = f.locate(&f.repo, "isotope")?;
+    assert_eq!(after[0].0, "z");
+    assert_eq!(score(&after, "z"), score(&before, "z") + 1.0 / 61.0);
+
+    fs::remove_file(f.repo.join("c"))?;
+    let remaining = f.locate(&f.repo, "turbine")?;
+    assert_eq!(remaining[0].0, "b");
+    assert_eq!(score(&remaining, "b"), score(&twice, "c"));
+    assert!(remaining.iter().all(|(path, _)| path != "c"));
     Ok(())
 }

@@ -89,25 +89,37 @@ impl<'a> TouchHistory<'a> {
         }
     }
 
-    pub fn select(&mut self, db: &Connection, revision: &str) -> Result<()> {
+    pub fn contains(&self, index: usize) -> bool {
+        self.nodes[index].references > 0
+    }
+
+    /// Return the membership changes for the historical search index as well.
+    pub fn select(&mut self, db: &Connection, revision: &str) -> Result<Vec<(usize, bool)>> {
+        let mut changes = Vec::new();
         let next = *self
             .by_hash
             .get(revision)
             .context("unmined benchmark revision")?;
         if self.current == Some(next) {
-            return Ok(());
+            return Ok(changes);
         }
         // Acquire the new reference first so shared ancestors stay active even
         // on a rewind or when switching between parents of a merge.
-        self.change_reference(db, next, true)?;
+        self.change_reference(db, next, true, &mut changes)?;
         if let Some(old) = self.current {
-            self.change_reference(db, old, false)?;
+            self.change_reference(db, old, false, &mut changes)?;
         }
         self.current = Some(next);
-        Ok(())
+        Ok(changes)
     }
 
-    fn change_reference(&mut self, db: &Connection, start: usize, add: bool) -> Result<()> {
+    fn change_reference(
+        &mut self,
+        db: &Connection,
+        start: usize,
+        add: bool,
+        changes: &mut Vec<(usize, bool)>,
+    ) -> Result<()> {
         let mut pending = vec![start];
         while let Some(i) = pending.pop() {
             let node = &mut self.nodes[i];
@@ -122,6 +134,7 @@ impl<'a> TouchHistory<'a> {
                     continue;
                 }
             }
+            changes.push((i, add));
             if node.paths.is_none() {
                 let paths = db
                     .prepare_cached(COMMIT_PATHS)?

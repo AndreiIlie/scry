@@ -8,7 +8,7 @@ Run `scry locate "empty search in src/parser.rs"` in the target checkout, or sel
 
 Scry keeps the committed index under `~/.local/share/scry` and refreshes it when HEAD changes. Each lookup reads current tracked edits and deletions and includes non-ignored untracked files. Linked worktrees share the committed cache and use their own working files.
 
-Content search uses SQLite FTS5 BM25 on UTF-8 files without NUL bytes. Path matches favor full paths, then basenames, then shared terms. Git history contributes each file's latest reachable touch and the number of commits it shares with the leading text and path match. Each signal adds `1 / (60 + rank)` to the score. Equal signal values receive the same rank.
+Content search uses SQLite FTS5 BM25 on UTF-8 files without NUL bytes. Path matches favor full paths, then basenames, then shared terms. Git history contributes each file's latest reachable touch and the number of commits it shares with the leading text and path match. Scry also searches one BM25 document per reachable commit, combining its message with the latest pre-fix wording of each linked issue or pull request. Each matching commit contributes its BM25 strength once to every current candidate path it touched. The sum ranks files for this fifth signal, so several weaker matches can outweigh a stronger one. Each signal adds `1 / (60 + rank)` to the score. Equal signal values receive the same rank.
 
 ## Import issue and pull-request history
 
@@ -28,7 +28,7 @@ The benchmark uses the latest snapshot strictly before the fix's committer time,
 
 ## Benchmark historical queries
 
-Run `scry benchmark` in the checkout, or `scry --repo /path/to/repo benchmark`. It visits commits reachable from HEAD in committer-time order. Each query ranks the tracked files in the fix's first-parent tree using that tree's BM25 corpus and Git ancestry. The benchmark uses its own in-memory index.
+Run `scry benchmark` in the checkout, or `scry --repo /path/to/repo benchmark`. It visits commits reachable from HEAD in committer-time order. Each query ranks the tracked files in the fix's first-parent tree using that tree's BM25 corpus and Git ancestry. The historical lookup searches commits reachable from that parent. Only snapshots recorded strictly before the evaluated fix can establish a link or supply wording, and the wording must also predate its linked commit. Both BM25 corpora contain only documents eligible for that query. The benchmark uses its own in-memory index.
 
 Each linked issue or pull request with usable pre-fix wording supplies one query. Otherwise the commit's full message supplies one query if the commit has one parent, changes at most 30 files (a rename counts once), and contains descriptive prose. These filters apply only to Git-message cases. Imported reports can cover merges, larger changes, and fixes with an empty message.
 

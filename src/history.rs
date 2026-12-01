@@ -112,93 +112,154 @@ fn unquoted_revert_prose(message: &str) -> impl Iterator<Item = &str> {
     QUOTATION.split(message)
 }
 
-fn closing_references<'a>(
-    message: &'a str,
-    ids: &'a HashMap<&str, usize>,
-    lengths: &'a BTreeSet<usize>,
-) -> impl Iterator<Item = &'a str> {
+fn closing_tails(message: &str) -> impl Iterator<Item = &str> {
     static VERB: LazyLock<Regex> = LazyLock::new(|| Regex::new(CLOSING_PREFIX).unwrap());
-    let tails = unquoted_revert_prose(message)
-        .flat_map(|prose| VERB.find_iter(prose).map(move |verb| &prose[verb.end()..]));
-    tails.filter_map(move |tail| {
-        // Prefer the longest complete ID, including any punctuation within the ID itself.
-        lengths.range(..=tail.len()).rev().find_map(|&length| {
-            let (id, rest) = tail.split_at_checked(length)?;
-            let rest = rest.trim_start_matches(['.', ')', ']', '}', '!', '?', ':']);
-            let ends_id = rest.is_empty()
-                || rest.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ';');
-            (ends_id && ids.contains_key(id)).then_some(id)
-        })
+    unquoted_revert_prose(message)
+        .flat_map(|prose| VERB.find_iter(prose).map(move |verb| &prose[verb.end()..]))
+}
+
+fn closing_id<'a>(
+    tail: &'a str,
+    ids: &HashMap<&str, usize>,
+    lengths: &BTreeSet<usize>,
+) -> Option<&'a str> {
+    // Prefer the longest complete ID, including any punctuation within the ID itself.
+    lengths.range(..=tail.len()).rev().find_map(|&length| {
+        let (id, rest) = tail.split_at_checked(length)?;
+        let rest = rest.trim_start_matches(['.', ')', ']', '}', '!', '?', ':']);
+        let ends_id = rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ';');
+        (ends_id && ids.contains_key(id)).then_some(id)
     })
 }
 
-/// Read imports in the same snapshot as the benchmark's pinned commit graph.
-pub fn resolve(db: &Connection, commits: &[Commit]) -> Result<ImportedCases> {
-    let mut cases = ImportedCases::default();
-    let reachable: HashMap<_, _> = commits.iter().map(|c| (c.hash.as_str(), c)).collect();
-    let mut items = BTreeMap::<(String, String), HashSet<&str>>::new();
-    {
-        let mut stmt = db.prepare("SELECT DISTINCT kind, id, fix_commit FROM issue_history")?;
+pub(crate) struct FixLinks<'a> {
+    db: &'a Connection,
+    pub commits: &'a [Commit],
+    pub by_hash: HashMap<&'a str, usize>,
+    // The first snapshot that can establish each record and explicit hash.
+    records: BTreeMap<(String, String), Vec<(i64, Option<usize>)>>,
+    tails: Vec<(usize, &'a str)>,
+}
+
+impl<'a> FixLinks<'a> {
+    pub fn new(db: &'a Connection, commits: &'a [Commit]) -> Result<Self> {
+        let by_hash: HashMap<_, _> = commits
+            .iter()
+            .enumerate()
+            .map(|(i, commit)| (commit.hash.as_str(), i))
+            .collect();
+        let mut records = BTreeMap::new();
+        let mut stmt = db.prepare(
+            "SELECT kind, id, min(text_at), fix_commit FROM issue_history GROUP BY kind, id, fix_commit"
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let explicit = items.entry((row.get(0)?, row.get(1)?)).or_default();
-            let hash: Option<String> = row.get(2)?;
-            if let Some(commit) = hash.and_then(|hash| reachable.get(hash.as_str())) {
-                explicit.insert(commit.hash.as_str());
+            let hash: Option<String> = row.get(3)?;
+            let index = hash.and_then(|hash| by_hash.get(hash.as_str()).copied());
+            records
+                .entry((row.get(0)?, row.get(1)?))
+                .or_insert_with(Vec::new)
+                .push((row.get(2)?, index));
+        }
+        let mut tails = Vec::new();
+        if !records.is_empty() {
+            for (i, commit) in commits.iter().enumerate() {
+                tails.extend(closing_tails(&commit.message).map(|tail| (i, tail)));
             }
         }
-    }
-    if items.is_empty() {
-        return Ok(cases);
-    }
-    let mut id_counts = HashMap::new();
-    for (_, id) in items.keys() {
-        *id_counts.entry(id.as_str()).or_insert(0) += 1;
-    }
-    let lengths = id_counts.keys().map(|id| id.len()).collect();
-    let mut closing = HashMap::<&str, HashSet<&str>>::new();
-    for commit in commits {
-        for id in closing_references(&commit.message, &id_counts, &lengths) {
-            closing.entry(id).or_default().insert(&commit.hash);
-        }
+        Ok(Self {
+            db,
+            commits,
+            by_hash,
+            records,
+            tails,
+        })
     }
 
-    let mut latest = db.prepare(
-        "SELECT title, body FROM issue_history
-         WHERE kind = ? AND id = ? AND text_at < ?
-         ORDER BY text_at DESC, subsecond DESC LIMIT 1",
-    )?;
-    for ((kind, id), explicit) in &items {
-        let candidates = if explicit.is_empty() {
-            let Some(references) = closing.get(id.as_str()) else {
-                cases.missing_link += 1;
+    pub fn resolve(
+        &self,
+        before: Option<i64>,
+        reachable: impl Fn(usize) -> bool,
+    ) -> Result<ImportedCases> {
+        let mut cases = ImportedCases::default();
+        let mut items = Vec::new();
+        let mut id_counts = HashMap::new();
+        for ((kind, id), links) in &self.records {
+            let mut eligible = links
+                .iter()
+                .filter(|(at, _)| before.is_none_or(|limit| *at < limit))
+                .peekable();
+            if eligible.peek().is_none() {
                 continue;
+            }
+            *id_counts.entry(id.as_str()).or_insert(0) += 1;
+            let explicit: HashSet<_> = eligible
+                .filter_map(|(_, fix)| *fix)
+                .filter(|&i| reachable(i))
+                .collect();
+            items.push((kind, id, explicit));
+        }
+        if items.is_empty() {
+            return Ok(cases);
+        }
+        let lengths = id_counts.keys().map(|id| id.len()).collect();
+        let mut closing = HashMap::<&str, HashSet<usize>>::new();
+        for &(i, tail) in &self.tails {
+            if reachable(i)
+                && let Some(id) = closing_id(tail, &id_counts, &lengths)
+            {
+                closing.entry(id).or_default().insert(i);
+            }
+        }
+
+        let mut latest = self.db.prepare_cached(
+            "SELECT title, body FROM issue_history
+             WHERE kind = ? AND id = ? AND text_at < ?
+             ORDER BY text_at DESC, subsecond DESC LIMIT 1",
+        )?;
+        for (kind, id, explicit) in &items {
+            let candidates = if explicit.is_empty() {
+                let Some(references) = closing.get(id.as_str()) else {
+                    cases.missing_link += 1;
+                    continue;
+                };
+                if id_counts[id.as_str()] > 1 {
+                    cases.ambiguous_link += 1;
+                    continue;
+                }
+                references
+            } else {
+                explicit
             };
-            if id_counts[id.as_str()] > 1 {
+            if candidates.len() > 1 {
                 cases.ambiguous_link += 1;
                 continue;
             }
-            references
-        } else {
-            explicit
-        };
-        if candidates.len() > 1 {
-            cases.ambiguous_link += 1;
-            continue;
+            let commit = &self.commits[*candidates.iter().next().unwrap()];
+            let cutoff = before.map_or(commit.committed_at, |at| at.min(commit.committed_at));
+            let wording = latest
+                .query_row(params![kind, id, cutoff], |row| {
+                    let title: String = row.get(0)?;
+                    let body: String = row.get(1)?;
+                    Ok(format!("{title}\n{body}").trim().to_owned())
+                })
+                .optional()?;
+            if let Some(query) = wording.filter(|text| !text.is_empty()) {
+                cases
+                    .by_fix
+                    .entry(commit.hash.clone())
+                    .or_default()
+                    .push(query);
+            } else {
+                cases.missing_pre_fix_text += 1;
+            }
         }
-        let hash = *candidates.iter().next().unwrap();
-        let wording = latest
-            .query_row(params![kind, id, reachable[hash].committed_at], |row| {
-                let title: String = row.get(0)?;
-                let body: String = row.get(1)?;
-                Ok(format!("{title}\n{body}").trim().to_owned())
-            })
-            .optional()?;
-        if let Some(query) = wording.filter(|text| !text.is_empty()) {
-            cases.by_fix.entry(hash.to_owned()).or_default().push(query);
-        } else {
-            cases.missing_pre_fix_text += 1;
-        }
+        Ok(cases)
     }
-    Ok(cases)
+}
+
+/// Read imports in the same snapshot as the pinned commit graph.
+pub fn resolve(db: &Connection, commits: &[Commit]) -> Result<ImportedCases> {
+    FixLinks::new(db, commits)?.resolve(None, |_| true)
 }

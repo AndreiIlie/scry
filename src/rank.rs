@@ -7,11 +7,14 @@ use anyhow::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
-    git::{Commit, Repository, TreeDelta},
+    git::{Repository, TreeDelta},
+    history::FixLinks,
     index,
 };
 
+mod history;
 mod touches;
+use history::ChangeHistory;
 use touches::TouchHistory;
 
 #[derive(Debug, PartialEq)]
@@ -25,19 +28,19 @@ pub(crate) struct BenchmarkRanker<'a> {
     history: &'a Connection,
     index: Connection,
     touches: TouchHistory<'a>,
+    changes: ChangeHistory<'a>,
 }
 
 impl<'a> BenchmarkRanker<'a> {
-    pub fn new(
-        repo: &'a Repository,
-        history: &'a Connection,
-        commits: &'a [Commit],
-    ) -> Result<Self> {
+    pub fn new(repo: &'a Repository, history: &'a Connection, links: FixLinks<'a>) -> Result<Self> {
+        let index = Connection::open_in_memory()?;
+        history::create_index(&index)?;
         Ok(Self {
             repo,
             history,
-            index: Connection::open_in_memory()?,
-            touches: TouchHistory::new(commits),
+            index,
+            touches: TouchHistory::new(links.commits),
+            changes: ChangeHistory::new(links),
         })
     }
 
@@ -46,13 +49,18 @@ impl<'a> BenchmarkRanker<'a> {
     pub fn at_commit(
         &mut self,
         revision: &str,
+        fix_time: i64,
         query: &str,
         delta: Option<TreeDelta<'_>>,
     ) -> Result<Vec<RankedPath>> {
         let tx = self.index.transaction()?;
         index::refresh(&tx, self.repo, revision, delta, None)?;
-        self.touches.select(self.history, revision)?;
-        let result = score(&tx, query, |seed| Ok(self.touches.signals(seed)))?;
+        let changes = self.touches.select(self.history, revision)?;
+        self.changes
+            .select(&tx, Some(fix_time), changes, |i| self.touches.contains(i))?;
+        let result = score(&tx, self.history, query, |seed| {
+            Ok(self.touches.signals(seed))
+        })?;
         tx.commit()?;
         Ok(result)
     }
@@ -69,9 +77,20 @@ pub fn live(
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let changes = repo.worktree_changes(head)?;
     let complete = index::refresh(&tx, repo, head, None, Some(&changes))?;
+    history::create_index(&tx)?;
     let mut overlay = tx.savepoint()?;
     index::overlay(&overlay, changes)?;
-    let result = score(&overlay, query, |seed| live_touches(&overlay, head, seed))?;
+    let commits = crate::store::reachable(&overlay, head)?;
+    let links = FixLinks::new(&overlay, &commits)?;
+    ChangeHistory::new(links).select(
+        &overlay,
+        None,
+        (0..commits.len()).map(|i| (i, true)),
+        |_| true,
+    )?;
+    let result = score(&overlay, &overlay, query, |seed| {
+        live_touches(&overlay, head, seed)
+    })?;
     overlay.rollback()?;
     overlay.commit()?; // RELEASE the rolled-back savepoint.
     if complete {
@@ -82,7 +101,7 @@ pub fn live(
     Ok(result)
 }
 
-type Scores = BTreeMap<Vec<u8>, [f64; 4]>;
+type Scores = BTreeMap<Vec<u8>, [f64; 5]>;
 type PathTouch = (Vec<u8>, i64, i64); // Path, latest timestamp, and commits shared with the seed.
 
 /// Equal values occupy the same position in a signal's sorted list.
@@ -157,6 +176,7 @@ impl Query<'_> {
 
 fn score(
     index_db: &Connection,
+    history_db: &Connection,
     text: &str,
     touches: impl FnOnce(Option<&[u8]>) -> Result<Vec<PathTouch>>,
 ) -> Result<Vec<RankedPath>> {
@@ -167,7 +187,7 @@ fn score(
     };
     let mut scores: Scores = index_db
         .prepare("SELECT path FROM files")?
-        .query_map([], |row| Ok((row.get(0)?, [0.0; 4])))?
+        .query_map([], |row| Ok((row.get(0)?, [0.0; 5])))?
         .collect::<rusqlite::Result<_>>()?;
 
     if !query.terms.is_empty() {
@@ -182,10 +202,17 @@ fn score(
                 "SELECT f.path, bm25(file_fts) FROM file_fts JOIN files f ON f.id = file_fts.rowid
              WHERE file_fts MATCH ?",
             )?
-            .query_map([expression], |row| Ok((row.get(0)?, row.get::<_, f64>(1)?)))?
+            .query_map([&expression], |row| {
+                Ok((row.get(0)?, row.get::<_, f64>(1)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         // SQLite's best BM25 match has the lowest value.
         fuse(&mut scores, 0, matches, f64::total_cmp);
+        let historical = history::scores(index_db, history_db, &expression)?
+            .into_iter()
+            .filter(|(path, _)| scores.contains_key(path))
+            .collect();
+        fuse(&mut scores, 4, historical, |a, b| b.total_cmp(a));
     }
     let path_matches = scores
         .keys()

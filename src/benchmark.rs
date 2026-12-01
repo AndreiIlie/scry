@@ -141,13 +141,14 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
             .cmp(&b.committed_at)
             .then_with(|| a.hash.cmp(&b.hash))
     });
-    let imports = history::resolve(&history, &commits)?;
+    let links = history::FixLinks::new(&history, &commits)?;
+    let imports = links.resolve(None, |_| true)?;
     let mut report = Report::default();
     report.skip("missing fix link", imports.missing_link);
     report.skip("ambiguous fix link", imports.ambiguous_link);
     report.skip("missing pre-fix text", imports.missing_pre_fix_text);
 
-    let mut ranker = rank::BenchmarkRanker::new(repo, &history, &commits)?;
+    let mut ranker = rank::BenchmarkRanker::new(repo, &history, links)?;
     let mut touched_paths =
         history.prepare("SELECT count(*) FROM commit_paths WHERE commit_hash = ?")?;
     let mut previous: Option<(&str, &str, Vec<Change>)> = None;
@@ -184,7 +185,7 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
                 previous
                     .as_ref()
                     .map(|(base, tip, changes)| TreeDelta { base, tip, changes });
-            let ranked = ranker.at_commit(parent, query, prior_delta)?;
+            let ranked = ranker.at_commit(parent, commit.committed_at, query, prior_delta)?;
             let delta = match &changes {
                 Some(delta) => delta,
                 None => changes.insert(repo.changes(Some(parent), &commit.hash)?),
