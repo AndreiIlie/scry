@@ -1,7 +1,7 @@
 use std::{collections::HashSet, env, fs, path::Path};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use crate::git::{Commit, Repository};
@@ -31,12 +31,16 @@ fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
              commit_hash TEXT NOT NULL, position INTEGER NOT NULL, parent_hash TEXT NOT NULL,
              PRIMARY KEY (commit_hash, position)
          ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS commit_children ON commit_parents(parent_hash);
          CREATE TABLE IF NOT EXISTS commit_paths (
              commit_hash TEXT NOT NULL, path BLOB NOT NULL,
              PRIMARY KEY (commit_hash, path)
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS shallow_roots (
              hash TEXT PRIMARY KEY
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS stale_ancestry (
+             hash TEXT PRIMARY KEY, refresh_root INTEGER NOT NULL
          ) WITHOUT ROWID;",
     )?;
     db.execute_batch(crate::history::SCHEMA)?;
@@ -49,56 +53,68 @@ fn cached(db: &Connection, hash: &str) -> Result<bool> {
         .query_row([hash], |row| row.get(0))?)
 }
 
-fn needs_revision_walk(
-    db: &Connection,
-    tip: &str,
-    shallow: &HashSet<String>,
-    stored: &HashSet<String>,
-) -> Result<bool> {
-    let mut contains = ancestry_query(db, "SELECT EXISTS(SELECT 1 FROM ancestry WHERE hash = ?2)")?;
+// Record the global shallow file once. Only cached descendants of a changed
+// boundary need their parent chains checked again when a caller selects them.
+fn reconcile_shallow_roots(db: &Connection, shallow: &HashSet<String>) -> Result<()> {
+    let stored = db
+        .prepare("SELECT hash FROM shallow_roots")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
     for root in stored.symmetric_difference(shallow) {
-        // Only a previously mined boundary change can invalidate a cached walk.
-        // An unmined tip can lead into any of the affected cached branches.
-        if cached(db, root)?
-            && (!cached(db, tip)?
-                || contains.query_row([tip, root], |row| row.get::<_, bool>(0))?)
-        {
-            return Ok(true);
+        db.execute(
+            "WITH RECURSIVE affected(hash) AS (
+                 SELECT hash FROM commits WHERE hash = ?1
+                 UNION
+                 SELECT p.commit_hash FROM commit_parents p JOIN affected a ON p.parent_hash = a.hash
+             )
+             INSERT OR IGNORE INTO stale_ancestry(hash, refresh_root) SELECT hash, 0 FROM affected",
+            [root],
+        )?;
+        db.execute(
+            "UPDATE stale_ancestry SET refresh_root = 1 WHERE hash = ?",
+            [root],
+        )?;
+        if shallow.contains(root) {
+            db.execute("INSERT INTO shallow_roots(hash) VALUES (?)", [root])?;
+        } else {
+            db.execute("DELETE FROM shallow_roots WHERE hash = ?", [root])?;
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 /// A cached commit and its entire ancestry become visible together.
 pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let shallow = repo.shallow_roots()?;
-    let stored = tx
-        .prepare("SELECT hash FROM shallow_roots")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    // A cached descendant can span a boundary that has since moved. Consult
-    // Git's walk on that transition, retaining the rows for unaffected commits.
-    let rewalk = needs_revision_walk(&tx, tip, &shallow, &stored)?;
-    let mut pending = if rewalk {
-        repo.revision_list(tip)?
-    } else {
-        vec![tip.to_owned()]
-    };
+    reconcile_shallow_roots(&tx, &shallow)?;
+    let mut pending = vec![tip.to_owned()];
     while let Some(hash) = pending.pop() {
-        let is_shallow = shallow.contains(&hash);
-        if cached(&tx, &hash)? {
-            if !rewalk || is_shallow == stored.contains(&hash) {
+        let refresh_root: Option<bool> = tx
+            .prepare_cached("DELETE FROM stale_ancestry WHERE hash = ? RETURNING refresh_root")?
+            .query_row([&hash], |row| row.get(0))
+            .optional()?;
+        match refresh_root {
+            Some(false) => {
+                // This commit's facts are complete. Follow its already cached edges.
+                let mut parents = tx.prepare_cached(
+                    "SELECT parent_hash FROM commit_parents WHERE commit_hash = ?",
+                )?;
+                for parent in parents.query_map([&hash], |row| row.get::<_, String>(0))? {
+                    pending.push(parent?);
+                }
                 continue;
             }
-            tx.execute("DELETE FROM commit_paths WHERE commit_hash = ?", [&hash])?;
-            tx.execute("DELETE FROM commit_parents WHERE commit_hash = ?", [&hash])?;
-            tx.execute("DELETE FROM shallow_roots WHERE hash = ?", [&hash])?;
+            Some(true) => {
+                tx.execute("DELETE FROM commit_paths WHERE commit_hash = ?", [&hash])?;
+                tx.execute("DELETE FROM commit_parents WHERE commit_hash = ?", [&hash])?;
+            }
+            None if cached(&tx, &hash)? => continue,
+            None => {}
         }
         let mut commit = repo.commit(&hash)?;
-        if is_shallow {
+        if shallow.contains(&hash) {
             commit.parents.clear();
-            tx.execute("INSERT INTO shallow_roots(hash) VALUES (?)", [&hash])?;
         }
         let touched = repo.touched_paths(commit.parents.first().map(String::as_str), &hash)?;
         tx.prepare_cached(
@@ -116,9 +132,7 @@ pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
         )?;
         for (position, parent) in (0_i64..).zip(commit.parents) {
             parents.execute(params![hash, position, parent])?;
-            if !rewalk {
-                pending.push(parent);
-            }
+            pending.push(parent);
         }
     }
     tx.commit()?;

@@ -146,14 +146,6 @@ impl Repository {
         }
     }
 
-    pub fn revision_list(&self, tip: &str) -> Result<Vec<String>> {
-        let hashes = self.git.run(&["rev-list", tip, "--"])?;
-        Ok(str::from_utf8(&hashes)?
-            .lines()
-            .map(str::to_owned)
-            .collect())
-    }
-
     pub fn common_dir(&self) -> &Path {
         &self.common_dir
     }

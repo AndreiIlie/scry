@@ -107,6 +107,37 @@ fn cached_ancestry_follows_the_pinned_branch_and_keeps_parent_order() -> Result<
 }
 
 #[test]
+fn another_branch_can_deepen_while_the_selected_tip_stays_cached() -> Result<()> {
+    let fixture = tempdir()?;
+    let dir = fixture.path().join("repo");
+    init(&dir)?;
+    let repo = Repository::open(&dir)?;
+    let mut db = open_at(&repo, &fixture.path().join("data"))?;
+    let main = repo.head()?;
+    git(&dir, &["switch", "-c", "maintenance"])?;
+    git(&dir, &["commit", "--allow-empty", "-m", "Maintain parser"])?;
+    let boundary = repo.head()?;
+    git(&dir, &["commit", "--allow-empty", "-m", "Repair parser"])?;
+    let maintenance = repo.head()?;
+    let shallow = repo.common_dir().join("shallow");
+    fs::write(&shallow, format!("{boundary}\n"))?;
+    mine(&mut db, &repo, &maintenance)?;
+    mine(&mut db, &repo, &main)?;
+    assert_eq!(reachable(&db, &maintenance)?.len(), 2);
+
+    fs::remove_file(shallow)?;
+    mine(&mut db, &repo, &main)?;
+    let boundaries: i64 = db.query_row("SELECT count(*) FROM shallow_roots", [], |r| r.get(0))?;
+    assert_eq!(boundaries, 0);
+    let writes = db.total_changes();
+    mine(&mut db, &repo, &main)?;
+    assert_eq!(db.total_changes(), writes);
+    mine(&mut db, &repo, &maintenance)?;
+    assert_eq!(reachable(&db, &maintenance)?.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn working_tree_reads_disk_contents_without_refreshing_the_git_index() -> Result<()> {
     let fixture = tempdir()?;
     let dir = fixture.path();
