@@ -97,15 +97,19 @@ pub struct ImportedCases {
 
 /// Regex fragment for a closing verb and its separator before an issue ID.
 pub(crate) const CLOSING_PREFIX: &str =
-    r"(?i:\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\b)\s*:?\s*";
+    r"(?i:\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?))(?:\s*:\s*|\s+)";
 
-fn unquoted_revert_prose(message: &str) -> &str {
-    if let Some(quoted) = message.strip_prefix("Revert \"")
-        && let Some(end_quote) = quoted.lines().next().and_then(|line| line.rfind('"'))
-    {
-        return &quoted[end_quote + 1..];
-    }
-    message
+fn unquoted_revert_prose(message: &str) -> impl Iterator<Item = &str> {
+    static QUOTATION: LazyLock<Regex> = LazyLock::new(|| {
+        // With --reference, Git writes the subject and author date next to the object ID.
+        // Reverting a merge includes a second such reference for its mainline parent.
+        let reference = r"[0-9a-f]{4,64} \([^\r\n]*, [0-9]{4}-[0-9]{2}-[0-9]{2}\)";
+        Regex::new(&format!(
+            r#"(?m)\A(?:Revert|Reapply) "[^\r\n]*"|^This reverts commit {reference}(?:, reversing\r?\nchanges made to {reference})?\."#
+        ))
+        .unwrap()
+    });
+    QUOTATION.split(message)
 }
 
 fn closing_references<'a>(
@@ -114,9 +118,9 @@ fn closing_references<'a>(
     lengths: &'a BTreeSet<usize>,
 ) -> impl Iterator<Item = &'a str> {
     static VERB: LazyLock<Regex> = LazyLock::new(|| Regex::new(CLOSING_PREFIX).unwrap());
-    let message = unquoted_revert_prose(message);
-    VERB.find_iter(message).filter_map(move |verb| {
-        let tail = &message[verb.end()..];
+    let tails = unquoted_revert_prose(message)
+        .flat_map(|prose| VERB.find_iter(prose).map(move |verb| &prose[verb.end()..]));
+    tails.filter_map(move |tail| {
         // Prefer the longest complete ID, including any punctuation within the ID itself.
         lengths.range(..=tail.len()).rev().find_map(|&length| {
             let (id, rest) = tail.split_at_checked(length)?;

@@ -140,6 +140,19 @@ fn closing_references_accept_colons_at_the_verb_and_after_a_complete_id() -> Res
 }
 
 #[test]
+fn a_url_fragment_does_not_close_an_issue() -> Result<()> {
+    let mut db = database()?;
+    load(&mut db, &[issue("#42", BEFORE, "empty search")])?;
+    let cases = resolve(
+        &db,
+        &[commit(A, "See https://support.example.invalid/fix#42")],
+    )?;
+    assert_eq!(cases.missing_link, 1);
+    assert!(cases.by_fix.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_revert_can_close_another_issue_in_its_own_prose() -> Result<()> {
     let mut db = database()?;
     load(
@@ -149,19 +162,22 @@ fn a_revert_can_close_another_issue_in_its_own_prose() -> Result<()> {
             issue("#8", BEFORE, "regression"),
         ],
     )?;
-    let cases = resolve(
-        &db,
-        &[
-            commit(A, "Fixes #42 by guarding empty input"),
-            commit(
-                B,
-                "Revert \"Fixes #42 by guarding empty input\"\n\nFixes #8 by restoring validation.",
-            ),
-        ],
-    )?;
-    assert_eq!(cases.by_fix.get(A).unwrap(), &["original"]);
-    assert_eq!(cases.by_fix.get(B).unwrap(), &["regression"]);
-    assert_eq!(cases.ambiguous_link, 0);
+    for revert in [
+        "Revert \"Fixes #42 by guarding empty input\"\n\nFixes #8 by restoring validation.",
+        "Fixes #8 by restoring validation\n\nThis reverts commit aaaaaaa (Fixes #42 by guarding empty input, 2025-03-10).",
+        "Restore validation\n\nThis reverts commit abcdef0 (Merge, 2025-03-12), reversing\nchanges made to aaaaaaa (Fixes #42 by guarding empty input, 2025-03-10).\n\nCloses:#8",
+    ] {
+        let cases = resolve(
+            &db,
+            &[
+                commit(A, "Fixes #42 by guarding empty input"),
+                commit(B, revert),
+            ],
+        )?;
+        assert_eq!(cases.ambiguous_link, 0, "{revert}");
+        assert_eq!(cases.by_fix[A], ["original"]);
+        assert_eq!(cases.by_fix[B], ["regression"]);
+    }
     Ok(())
 }
 
