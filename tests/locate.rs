@@ -204,6 +204,16 @@ fn historical_changes_accumulate_on_working_tree_candidates() -> Result<()> {
     assert_eq!(after[0].0, "z");
     assert_eq!(score(&after, "z"), score(&before, "z") + 1.0 / 61.0);
 
+    // Older importers update an existing snapshot even when its wording is identical.
+    let db = f.db()?;
+    db.execute("UPDATE issue_history SET body = body", [])?;
+    let warm: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM change_index_state)", [], |r| {
+        r.get(0)
+    })?;
+    assert!(warm);
+    db.execute("UPDATE issue_history SET body = ''", [])?;
+    assert_eq!(f.locate(&f.repo, "isotope")?, before);
+
     fs::remove_file(f.repo.join("c"))?;
     let remaining = f.locate(&f.repo, "turbine")?;
     assert_eq!(remaining[0].0, "b");
@@ -221,7 +231,7 @@ fn live_change_index_is_reused_and_tracks_worktrees_and_shallow_boundaries() -> 
     f.commit(2, "update")?;
     let boundary = f.git(&["rev-parse", "HEAD"], 2)?;
     f.write("b", b"third")?;
-    f.commit(3, "change")?;
+    f.commit(3, "opal")?;
     let full = f.locate(&f.repo, "quartz")?;
     assert_eq!(full[0].0, "a");
 
@@ -233,12 +243,12 @@ fn live_change_index_is_reused_and_tracks_worktrees_and_shallow_boundaries() -> 
     assert_eq!(f.locate(&f.repo, "quartz")?, full);
     db.execute_batch("DROP TRIGGER reject_refresh")?;
 
-    f.git(&["worktree", "add", "--detach", "../linked", "HEAD~2"], 3)?;
-    assert_eq!(
-        f.locate(&f.repo.with_file_name("linked"), "quartz")?.len(),
-        1
-    );
-    assert_eq!(f.locate(&f.repo, "quartz")?, full);
+    let tip = f.locate(&f.repo, "opal")?;
+    assert_eq!(score(&tip, "b"), 2.0 / 61.0);
+    f.git(&["worktree", "add", "--detach", "../linked", "HEAD~1"], 3)?;
+    let ancestor = f.locate(&f.repo.with_file_name("linked"), "opal")?;
+    assert_eq!(score(&ancestor, "b"), 1.0 / 61.0);
+    assert_eq!(f.locate(&f.repo, "opal")?, tip);
 
     let shallow = f.repo.join(".git/shallow");
     fs::write(&shallow, format!("{boundary}\n"))?;

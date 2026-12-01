@@ -52,7 +52,6 @@ fn timestamp(value: &str) -> Result<(i64, String)> {
 pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
     let input = File::open(file).with_context(|| format!("opening {}", file.display()))?;
     let tx = db.transaction()?;
-    let mut changed = false;
     {
         let mut insert = tx.prepare(
             "INSERT INTO issue_history(kind, id, text_at, subsecond, title, body, fix_commit)
@@ -72,7 +71,7 @@ pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
             );
             ensure!(!row.id.trim().is_empty(), "{}: empty id", location());
             let (seconds, fraction) = timestamp(&row.text_at).with_context(location)?;
-            let written = insert
+            insert
                 .execute(params![
                     row.kind,
                     row.id,
@@ -83,11 +82,7 @@ pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
                     row.fix_commit.map(|hash| hash.to_ascii_lowercase())
                 ])
                 .with_context(location)?;
-            changed |= written != 0;
         }
-    }
-    if changed {
-        tx.execute("DELETE FROM change_index_state", [])?;
     }
     tx.commit()?;
     Ok(())

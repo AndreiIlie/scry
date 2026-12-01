@@ -14,8 +14,10 @@ pub(super) fn create_index(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn refresh_live(db: &Connection, head: &str) -> Result<()> {
+    // A cache built before the triggers were installed could have missed an older CLI's writes.
     let current: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM change_index_state WHERE revision = ?)",
+        "SELECT EXISTS(SELECT 1 FROM change_index_state WHERE revision = ?)
+            AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'invalidate_history_on_stale_tip')",
         [head],
         |r| r.get(0),
     )?;
@@ -24,6 +26,19 @@ pub(super) fn refresh_live(db: &Connection, head: &str) -> Result<()> {
     }
 
     create_index(db)?;
+    // Install these in the same transaction that publishes the first protected cache.
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS invalidate_history_on_snapshot_insert
+         AFTER INSERT ON issue_history BEGIN DELETE FROM change_index_state; END;
+         CREATE TRIGGER IF NOT EXISTS invalidate_history_on_snapshot_update
+         AFTER UPDATE ON issue_history
+         WHEN OLD.title IS NOT NEW.title OR OLD.body IS NOT NEW.body
+              OR OLD.fix_commit IS NOT NEW.fix_commit
+         BEGIN DELETE FROM change_index_state; END;
+         CREATE TRIGGER IF NOT EXISTS invalidate_history_on_stale_tip
+         AFTER INSERT ON stale_ancestry
+         BEGIN DELETE FROM change_index_state WHERE revision = NEW.hash; END;",
+    )?;
     db.execute("DELETE FROM change_fts", [])?;
     let commits = crate::store::reachable(db, head)?;
     let reports = crate::history::resolve(db, &commits)?.by_fix;
