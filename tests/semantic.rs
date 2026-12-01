@@ -5,12 +5,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Condvar, Mutex},
+    sync::{Barrier, Mutex},
     thread,
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use common::Fixture;
 use ndarray::{Array2, array};
 use rusqlite::Connection;
@@ -20,7 +20,7 @@ use scry::{git::Repository, semantic::SemanticEncoder, store};
 struct FakeEncoder {
     documents: Mutex<BTreeMap<String, usize>>,
     writer_probe: Option<PathBuf>,
-    first_lookups: Option<(Mutex<usize>, Condvar)>,
+    first_lookups: Option<Barrier>,
 }
 
 impl FakeEncoder {
@@ -47,17 +47,8 @@ impl SemanticEncoder for FakeEncoder {
 
     fn encode_query(&self, query: &str) -> Result<Array2<f32>> {
         self.probe()?;
-        if let Some((remaining, ready)) = &self.first_lookups {
-            let mut remaining = remaining.lock().unwrap();
-            *remaining -= 1;
-            ready.notify_all();
-            let (remaining, _) = ready
-                .wait_timeout_while(remaining, Duration::from_secs(10), |n| *n > 0)
-                .unwrap();
-            ensure!(
-                *remaining == 0,
-                "concurrent lookups did not reach query encoding"
-            );
+        if let Some(ready) = &self.first_lookups {
+            ready.wait();
         }
         if query == "empty embedding" {
             return Ok(Array2::zeros((0, 2)));
@@ -235,26 +226,40 @@ fn linked_worktrees_can_open_a_fresh_cache_together() -> Result<()> {
     f.write("app.rs", b"fn paired() {}")?;
     f.commit(1, "initial")?;
     f.git(&["worktree", "add", "--detach", "../linked"], 1)?;
-    let linked = f.repo.with_file_name("linked");
-    let cache = db_path(&f, &f.repo, "semantic.sqlite3")?;
-    assert!(!cache.exists());
+    let repos = [
+        Repository::open(&f.repo)?,
+        Repository::open(&f.repo.with_file_name("linked"))?,
+    ];
+    let root = f.data_root();
+    let lookup = |repo: &Repository, root: &Path, enc: &FakeEncoder| -> Result<()> {
+        let mut out = Vec::new();
+        scry::run_locate(repo, root, "symptom", enc, &mut out)?;
+        assert_eq!(String::from_utf8(out)?, format!("{}\tapp.rs\n", 2. / 61.));
+        Ok(())
+    };
 
-    const CALLERS: usize = 8;
+    // Reserve the writer slot in DELETE mode. A connection switching to WAL must
+    // upgrade its read transaction, which can return BUSY without a busy-handler wait.
+    let contended_root = f.home.join("contended");
+    let cache = store::repo_data_dir(&repos[0], &contended_root)?.join("semantic.sqlite3");
+    let blocker = Connection::open(&cache)?;
+    let mode: String = blocker.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    assert_eq!(mode, "delete");
+    blocker.execute_batch("BEGIN IMMEDIATE; SELECT count(*) FROM sqlite_master")?;
     let enc = FakeEncoder {
-        first_lookups: Some((Mutex::new(CALLERS), Condvar::new())),
+        first_lookups: Some(Barrier::new(2)),
         ..Default::default()
     };
+    let gate = enc.first_lookups.as_ref().unwrap();
     thread::scope(|scope| -> Result<()> {
-        let jobs: Vec<_> = [&f.repo, &linked]
-            .into_iter()
-            .cycle()
-            .take(CALLERS)
-            .map(|path| scope.spawn(|| f.locate_with_encoder(path, "symptom", &enc)))
-            .collect();
-        for job in jobs {
-            assert_eq!(job.join().unwrap()?, [("app.rs".to_owned(), 2. / 61.)]);
-        }
-        Ok(())
+        let release = scope.spawn(move || {
+            gate.wait(); // The lookup has reached query encoding, just before opening the cache.
+            thread::sleep(Duration::from_millis(100));
+            blocker.execute_batch("ROLLBACK")
+        });
+        let ranked = lookup(&repos[1], &contended_root, &enc);
+        release.join().unwrap()?;
+        ranked.context("switching the contended cache to WAL")
     })?;
     let db = Connection::open(cache)?;
     assert_eq!(
@@ -262,6 +267,30 @@ fn linked_worktrees_can_open_a_fresh_cache_together() -> Result<()> {
             .get::<_, i64>(0))?,
         1
     );
+
+    const CALLERS: usize = 8;
+    let enc = FakeEncoder {
+        first_lookups: Some(Barrier::new(CALLERS)),
+        ..Default::default()
+    };
+    let cache = store::repo_data_dir(&repos[0], &root)?.join("semantic.sqlite3");
+    for attempt in 1..=24 {
+        assert!(!cache.exists());
+        thread::scope(|scope| -> Result<()> {
+            let jobs: Vec<_> = repos
+                .iter()
+                .cycle()
+                .take(CALLERS)
+                .map(|repo| scope.spawn(|| lookup(repo, &root, &enc)))
+                .collect();
+            for job in jobs {
+                job.join().unwrap()?;
+            }
+            Ok(())
+        })
+        .with_context(|| format!("concurrent cache initialization {attempt}"))?;
+        fs::remove_file(&cache)?;
+    }
     Ok(())
 }
 
