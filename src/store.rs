@@ -70,9 +70,23 @@ fn initialize(db: &Connection, schemas: &[&str]) -> rusqlite::Result<bool> {
 
 pub(crate) fn open_wal(path: &Path, schemas: &[&str]) -> Result<Connection> {
     const TIMEOUT: Duration = Duration::from_secs(30);
+    // Two first openers of an empty database can both try to unlink its new WAL.
+    // Hold a separate lock until SQLite has written the schema and the first page.
+    #[cfg(unix)]
+    let lock = fs::File::open(path.parent().context("missing database directory")?);
+    #[cfg(not(unix))]
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"));
+    let lock =
+        lock.with_context(|| format!("opening initialization lock for {}", path.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking initialization of {}", path.display()))?;
+
     let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    // Concurrent first opens can both hold a read lock before upgrading to WAL.
-    // Retry initialization with a single deadline across all its statements.
+    // An existing connection can still hold SQLite locks during initialization.
     db.busy_timeout(Duration::ZERO)?;
     let deadline = Instant::now() + TIMEOUT;
     let mut pause = Duration::from_millis(2);
@@ -99,6 +113,7 @@ pub(crate) fn open_wal(path: &Path, schemas: &[&str]) -> Result<Connection> {
         pause = (pause * 2).min(Duration::from_millis(50));
     }
     db.busy_timeout(TIMEOUT)?;
+    drop(lock);
     Ok(db)
 }
 
