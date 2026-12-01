@@ -57,8 +57,7 @@ pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
             "INSERT INTO issue_history(kind, id, text_at, subsecond, title, body, fix_commit)
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(kind, id, text_at, subsecond) DO UPDATE SET
-               title = excluded.title, body = excluded.body, fix_commit = excluded.fix_commit
-             WHERE title IS NOT excluded.title OR body IS NOT excluded.body OR fix_commit IS NOT excluded.fix_commit",
+               title = excluded.title, body = excluded.body, fix_commit = excluded.fix_commit",
         )?;
         for (index, line) in BufReader::new(input).lines().enumerate() {
             let location = || format!("{} line {}", file.display(), index + 1);
