@@ -1,0 +1,41 @@
+pub mod git;
+pub mod store;
+
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Select a Git working tree.
+    #[arg(long, global = true, default_value = ".", value_name = "PATH")]
+    repo: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Import dated issue and pull-request snapshots from JSON Lines.
+    Import { file: PathBuf },
+    /// Rank paths in the current working tree.
+    Locate { query: String },
+    /// Evaluate historical queries at their fixing commits' first parents.
+    Benchmark,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let repo = git::Repository::open(&cli.repo)?;
+    let mut db = store::open(&repo)?;
+    match cli.command {
+        Command::Import { .. } => bail!("import is not implemented yet"),
+        Command::Locate { .. } | Command::Benchmark => {
+            let head = repo.head()?;
+            store::mine(&mut db, &repo, &head)?;
+            bail!("ranking is not implemented yet")
+        }
+    }
+}
