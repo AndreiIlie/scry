@@ -1,3 +1,4 @@
+mod benchmark;
 pub mod git;
 pub mod history;
 mod index;
@@ -9,7 +10,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -57,7 +58,7 @@ fn main() -> Result<()> {
         Command::Benchmark => {
             let head = repo.head()?;
             store::mine(&mut db, &repo, &head)?;
-            bail!("benchmark is not implemented yet")
+            benchmark::evaluate(&repo, &mut db, &head)?.write(io::stdout().lock())
         }
     }
 }

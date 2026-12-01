@@ -25,3 +25,17 @@ Run `scry --repo /path/to/repo import history.jsonl`, or run `scry import histor
 For each record, one distinct full fixing hash reachable from HEAD across all its snapshots selects the fix. Conflicting reachable hashes make the link ambiguous. With no reachable explicit hash, a closing verb such as `Fixes #42`, `Closed APP-17`, or `Resolves owner/repo#42` must identify a single record and a single reachable commit. An ordinary mention supplies no link.
 
 The benchmark uses the latest snapshot strictly before the fix's committer time, even when a later revision supplies the fixing hash. If both text fields in that snapshot are blank, the record counts as missing pre-fix text.
+
+## Benchmark historical queries
+
+Run `scry benchmark` in the checkout, or `scry --repo /path/to/repo benchmark`. It visits commits reachable from HEAD in committer-time order. Each query ranks the tracked files in the fix's first-parent tree using that tree's BM25 corpus and Git ancestry. The benchmark uses its own in-memory index.
+
+Each linked issue or pull request with usable pre-fix wording supplies one query. Otherwise the commit's full message supplies one query if the commit has one parent, changes at most 30 files (a rename counts once), and contains descriptive prose. These filters apply only to Git-message cases. Imported reports can cover merges, larger changes, and fixes with an empty message.
+
+For message eligibility, Scry strips the terminal Git trailer block and issue references such as `#42`, `owner/repo#42`, and `KEY-42`, including their closing verbs. The remaining prose must contain an alphanumeric word beyond the generic terms. Scry treats `bug`, `bugs`, `change`, `changes`, `chore`, `cleanup`, `fix`, `fixed`, `fixes`, `fmt`, `format`, `formatting`, `reformat`, `update`, `updated`, `updates`, and `wip` as generic regardless of capitalization.
+
+After ranking, Scry compares the results with the changed file paths from the first parent. Renames and deletions use their old paths. Additions are counted separately for each evaluated query. A query with no eligible parent paths is skipped.
+
+- **Recall@5 and Recall@10** average each scored query's fraction of eligible paths found in the first five and ten results, respectively.
+- **Mean reciprocal rank (MRR)** averages the reciprocal of the first relevant path's position in the full ranking. A query with no hit contributes zero.
+- **Counts** show scored queries by source and skipped cases by reason. An imported record with missing pre-fix text can count as a skip while its fix supplies a Git-message case. With zero scored queries, all three metrics are unavailable.

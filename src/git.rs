@@ -147,6 +147,31 @@ impl Repository {
         })
     }
 
+    /// Ask Git for its terminal trailer block, including continuation lines.
+    pub fn message_without_trailers<'a>(&self, commit: &'a Commit) -> Result<&'a str> {
+        let message = commit.message.trim_end();
+        if !message.contains('\n') {
+            return Ok(message);
+        }
+        let trailers = git_at(
+            &self.root,
+            &[
+                "log",
+                "-1",
+                "--no-patch",
+                "--no-notes",
+                "--no-decorate",
+                "--no-show-signature",
+                "--encoding=UTF-8",
+                "--format=format:%(trailers)",
+                &commit.hash,
+                "--",
+            ],
+        )?;
+        let trailers = String::from_utf8_lossy(&trailers);
+        Ok(message.strip_suffix(trailers.trim_end()).unwrap_or(message))
+    }
+
     pub fn tree(&self, tip: &str) -> Result<Vec<Entry>> {
         let out = git_at(&self.root, &["ls-tree", "-r", "-z", "--full-tree", tip])?;
         nul_fields(&out)
