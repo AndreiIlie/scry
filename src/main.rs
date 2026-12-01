@@ -1,4 +1,5 @@
 pub mod git;
+pub mod history;
 pub mod store;
 
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ fn main() -> Result<()> {
     let repo = git::Repository::open(&cli.repo)?;
     let mut db = store::open(&repo)?;
     match cli.command {
-        Command::Import { .. } => bail!("import is not implemented yet"),
+        Command::Import { file } => history::import(&mut db, &file),
         Command::Locate { .. } | Command::Benchmark => {
             let head = repo.head()?;
             store::mine(&mut db, &repo, &head)?;

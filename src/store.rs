@@ -34,6 +34,7 @@ fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
              PRIMARY KEY (commit_hash, path)
          ) WITHOUT ROWID;",
     )?;
+    db.execute_batch(crate::history::SCHEMA)?;
     Ok(db)
 }
 
