@@ -115,6 +115,57 @@ fn links_require_distinct_reachable_hashes_or_unique_complete_closing_references
 }
 
 #[test]
+fn closing_references_accept_colons_at_the_verb_and_after_a_complete_id() -> Result<()> {
+    let mut db = database()?;
+    load(
+        &mut db,
+        &[
+            issue("#42", BEFORE, "empty search"),
+            issue("#420", BEFORE, "another issue"),
+            issue("#4", BEFORE, "shorter ID"),
+        ],
+    )?;
+    let cases = resolve(
+        &mut db,
+        &[
+            commit(A, "Fixes #42: empty search"),
+            commit(B, "Closes:#420. Fixes #42:part and closes #4suffix"),
+        ],
+    )?;
+    assert_eq!(cases.by_fix.get(A).unwrap(), &["empty search"]);
+    assert_eq!(cases.by_fix.get(B).unwrap(), &["another issue"]);
+    assert_eq!(cases.missing_link, 1);
+    assert_eq!(cases.ambiguous_link, 0);
+    Ok(())
+}
+
+#[test]
+fn a_revert_can_close_another_issue_in_its_own_prose() -> Result<()> {
+    let mut db = database()?;
+    load(
+        &mut db,
+        &[
+            issue("#42", BEFORE, "original"),
+            issue("#8", BEFORE, "regression"),
+        ],
+    )?;
+    let cases = resolve(
+        &mut db,
+        &[
+            commit(A, "Fixes #42 by guarding empty input"),
+            commit(
+                B,
+                "Revert \"Fixes #42 by guarding empty input\"\n\nFixes #8 by restoring validation.",
+            ),
+        ],
+    )?;
+    assert_eq!(cases.by_fix.get(A).unwrap(), &["original"]);
+    assert_eq!(cases.by_fix.get(B).unwrap(), &["regression"]);
+    assert_eq!(cases.ambiguous_link, 0);
+    Ok(())
+}
+
+#[test]
 fn latest_strictly_pre_fix_wording_can_be_blank_or_body_only() -> Result<()> {
     let mut db = database()?;
     let mut body_only = issue("#1", "1970-01-01T00:00:01.9999999999Z", "");

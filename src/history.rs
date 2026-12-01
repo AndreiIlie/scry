@@ -95,20 +95,32 @@ pub struct ImportedCases {
     pub missing_pre_fix_text: usize,
 }
 
+/// Regex fragment for a closing verb and its separator before an issue ID.
+pub(crate) const CLOSING_PREFIX: &str =
+    r"(?i:\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\b)\s*:?\s*";
+
+fn unquoted_revert_prose(message: &str) -> &str {
+    if let Some(quoted) = message.strip_prefix("Revert \"")
+        && let Some(end_quote) = quoted.lines().next().and_then(|line| line.rfind('"'))
+    {
+        return &quoted[end_quote + 1..];
+    }
+    message
+}
+
 fn closing_references<'a>(
     message: &'a str,
     ids: &'a HashMap<&str, usize>,
     lengths: &'a BTreeSet<usize>,
 ) -> impl Iterator<Item = &'a str> {
-    static VERB: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?):?\s+").unwrap()
-    });
+    static VERB: LazyLock<Regex> = LazyLock::new(|| Regex::new(CLOSING_PREFIX).unwrap());
+    let message = unquoted_revert_prose(message);
     VERB.find_iter(message).filter_map(move |verb| {
         let tail = &message[verb.end()..];
         // Prefer the longest complete ID, including any punctuation within the ID itself.
         lengths.range(..=tail.len()).rev().find_map(|&length| {
             let (id, rest) = tail.split_at_checked(length)?;
-            let rest = rest.trim_start_matches(['.', ')', ']', '}', '!', '?']);
+            let rest = rest.trim_start_matches(['.', ')', ']', '}', '!', '?', ':']);
             let ends_id = rest.is_empty()
                 || rest.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ';');
             (ends_id && ids.contains_key(id)).then_some(id)
