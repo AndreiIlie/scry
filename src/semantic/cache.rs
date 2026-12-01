@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{ChunkEmbedding, FileChunks, SemanticEncoder};
 use crate::{
@@ -17,15 +17,13 @@ pub(crate) struct SemanticCache(Connection);
 impl SemanticCache {
     pub fn open_at(repo: &Repository, root: &Path) -> Result<Self> {
         let path = store::repo_data_dir(repo, root)?.join("semantic.sqlite3");
-        let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        db.busy_timeout(Duration::from_secs(30))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS semantic_files (
+        let db = store::open_wal(
+            &path,
+            &["CREATE TABLE IF NOT EXISTS semantic_files (
                  model_key TEXT NOT NULL, path BLOB NOT NULL,
                  blob_oid TEXT NOT NULL, chunks BLOB NOT NULL,
                  PRIMARY KEY (model_key, path, blob_oid)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;"],
         )?;
         Ok(Self(db))
     }
@@ -63,7 +61,9 @@ impl SemanticCache {
     }
 
     fn put_many(&mut self, model: &str, files: &[((Vec<u8>, String), FileChunks)]) -> Result<()> {
-        let tx = self.0.transaction()?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut write = tx.prepare_cached(
             "INSERT OR IGNORE INTO semantic_files(model_key, path, blob_oid, chunks)
              VALUES (?, ?, ?, ?)",

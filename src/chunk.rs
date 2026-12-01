@@ -268,10 +268,10 @@ fn parse(path: &str, text: &str, chunks: &mut Chunks<'_>) -> Option<()> {
 }
 
 pub fn chunk_file(path: &[u8], bytes: &[u8]) -> Vec<String> {
-    let Ok(text) = str::from_utf8(bytes) else {
+    let Some(text) = crate::index::text(bytes) else {
         return vec![];
     };
-    if text.contains('\0') || text.trim().is_empty() {
+    if text.trim().is_empty() {
         return vec![];
     }
     let path = String::from_utf8_lossy(path);
@@ -397,7 +397,7 @@ mod tests {
                 .all(|c| c.len() <= LIMIT && c.starts_with("File: guide.txt\n\n"))
         );
         assert_eq!(bodies(&chunks), dense);
-        let malformed = "@".repeat(4500);
+        let malformed = format!("fn keep() {{}}\n{}", "@".repeat(4500));
         let parsed = chunk_file(b"bad.rs", malformed.as_bytes());
         assert!(parsed.iter().all(|c| c.starts_with("File: bad.rs\n\n")));
         assert_eq!(bodies(&parsed), malformed);

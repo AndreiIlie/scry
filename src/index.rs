@@ -16,35 +16,54 @@ pub(super) fn create_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// A completed revision change passes the applied delta to the caller. A reset
-/// replaces the entire previous tree, including paths absent from the delta.
-/// Returns false when a missing blob is covered by the working-tree overlay.
-/// That view can be scored, then the caller must roll back the incomplete refresh.
-pub(super) fn refresh(
+pub(super) enum RefreshChanges<'a> {
+    Borrowed(&'a [Change]),
+    Owned(Vec<Change>),
+}
+
+impl RefreshChanges<'_> {
+    pub fn as_slice(&self) -> &[Change] {
+        match self {
+            Self::Borrowed(changes) => changes,
+            Self::Owned(changes) => changes,
+        }
+    }
+}
+
+pub(super) enum Refresh<'a> {
+    Unchanged,
+    /// A missing blob is covered by the overlay. Roll back this refresh after scoring.
+    Incomplete,
+    /// A reset replaces the previous tree, including paths absent from the delta.
+    Applied {
+        reset: bool,
+        changes: RefreshChanges<'a>,
+    },
+}
+
+pub(super) fn refresh<'a>(
     db: &Connection,
     repo: &Repository,
     revision: &str,
-    delta: Option<TreeDelta<'_>>,
+    delta: Option<TreeDelta<'a>>,
     worktree: Option<&WorktreeChanges>,
-    applied: impl FnOnce(bool, &[Change]) -> Result<()>,
-) -> Result<bool> {
+) -> Result<Refresh<'a>> {
     let previous: Option<String> = db
         .query_row("SELECT revision FROM index_state WHERE id = 1", [], |row| {
             row.get(0)
         })
         .optional()?;
     if previous.as_deref() == Some(revision) {
-        return Ok(true);
+        return Ok(Refresh::Unchanged);
     }
 
-    let fetched;
     let mut reset = previous.is_none();
     let changes = if let Some(delta) =
         delta.filter(|d| Some(d.base) == previous.as_deref() && d.tip == revision)
     {
-        delta.changes
+        RefreshChanges::Borrowed(delta.changes)
     } else {
-        fetched = match repo.compare_trees(previous.as_deref(), revision, false) {
+        let fetched = match repo.compare_trees(previous.as_deref(), revision, false) {
             Err(error) if previous.is_some() => {
                 // A rebase and garbage collection can remove the cached tree from Git.
                 let tree = repo
@@ -56,13 +75,18 @@ pub(super) fn refresh(
             }
             changes => changes?,
         };
-        &fetched
+        RefreshChanges::Owned(fetched)
     };
     // Remove all source paths before inserting any rename destinations.
-    for source in changes.iter().filter_map(|change| change.old.as_ref()) {
+    for source in changes
+        .as_slice()
+        .iter()
+        .filter_map(|change| change.old.as_ref())
+    {
         remove(db, &source.path)?;
     }
     let blobs = changes
+        .as_slice()
         .iter()
         .filter_map(|change| change.new.as_ref())
         .filter(|entry| entry.is_blob);
@@ -80,14 +104,14 @@ pub(super) fn refresh(
         complete = false;
         Ok(())
     })?;
-    if complete {
-        applied(reset, changes)?;
-        db.execute(
-            "INSERT OR REPLACE INTO index_state(id, revision) VALUES (1, ?)",
-            [revision],
-        )?;
+    if !complete {
+        return Ok(Refresh::Incomplete);
     }
-    Ok(complete)
+    db.execute(
+        "INSERT OR REPLACE INTO index_state(id, revision) VALUES (1, ?)",
+        [revision],
+    )?;
+    Ok(Refresh::Applied { reset, changes })
 }
 
 pub(super) fn overlay(db: &Connection, changes: &WorktreeChanges) -> Result<()> {
@@ -108,12 +132,14 @@ fn remove(db: &Connection, path: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn text(bytes: &[u8]) -> Option<&str> {
+    str::from_utf8(bytes).ok().filter(|s| !s.contains('\0'))
+}
+
 fn insert(db: &Connection, path: &[u8], blob: Option<&str>, contents: &[u8]) -> Result<()> {
     db.prepare_cached("INSERT INTO files(path, blob) VALUES (?, ?)")?
         .execute(params![path, blob])?;
-    if let Ok(text) = str::from_utf8(contents)
-        && !text.contains('\0')
-    {
+    if let Some(text) = text(contents) {
         db.prepare_cached("INSERT INTO file_fts(rowid, content) VALUES (?, ?)")?
             .execute(params![db.last_insert_rowid(), text])?;
     }

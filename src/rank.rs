@@ -75,11 +75,11 @@ impl<'a> BenchmarkRanker<'a> {
         delta: Option<TreeDelta<'_>>,
     ) -> Result<Vec<RankedPath>> {
         let tx = self.index.transaction()?;
-        index::refresh(&tx, self.repo, revision, delta, None, |reset, changes| {
-            let (Some(cache), Some(model)) = (&mut self.semantic_cache, self.encoder.model_key())
-            else {
-                return Ok(());
-            };
+        let refresh = index::refresh(&tx, self.repo, revision, delta, None)?;
+        if let index::Refresh::Applied { reset, changes } = refresh
+            && let (Some(cache), Some(model)) = (&mut self.semantic_cache, self.encoder.model_key())
+        {
+            let changes = changes.as_slice();
             if reset {
                 self.active_semantic.clear();
             }
@@ -102,8 +102,8 @@ impl<'a> BenchmarkRanker<'a> {
                 self.encoder,
                 added,
                 &mut self.active_semantic,
-            )
-        })?;
+            )?;
+        }
         let changes = self.touches.select(self.history, revision)?;
         self.changes
             .select(&tx, fix_time, &changes, |i| self.touches.contains(i))?;
@@ -139,7 +139,10 @@ pub(crate) fn live(
     index::create_schema(&tx)?;
     let changes = repo.worktree_changes(head)?;
     let mut files = tx.savepoint()?;
-    let complete = index::refresh(&files, repo, head, None, Some(&changes), |_, _| Ok(()))?;
+    let incomplete = matches!(
+        index::refresh(&files, repo, head, None, Some(&changes))?,
+        index::Refresh::Incomplete
+    );
     let mut overlay = files.savepoint()?;
     index::overlay(&overlay, &changes)?;
     let mut scores = lexical_scores(&overlay, query, HistoryScope::Live(head))?;
@@ -160,7 +163,7 @@ pub(crate) fn live(
     }
     overlay.rollback()?;
     overlay.commit()?; // RELEASE the rolled-back savepoint.
-    if !complete {
+    if incomplete {
         files.rollback()?;
     }
     files.commit()?;

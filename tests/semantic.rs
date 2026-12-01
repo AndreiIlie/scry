@@ -5,11 +5,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Condvar, Mutex},
+    thread,
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use common::Fixture;
 use ndarray::{Array2, array};
 use rusqlite::Connection;
@@ -19,6 +20,7 @@ use scry::{git::Repository, semantic::SemanticEncoder, store};
 struct FakeEncoder {
     documents: Mutex<BTreeMap<String, usize>>,
     writer_probe: Option<PathBuf>,
+    first_lookups: Option<(Mutex<usize>, Condvar)>,
 }
 
 impl FakeEncoder {
@@ -45,6 +47,18 @@ impl SemanticEncoder for FakeEncoder {
 
     fn encode_query(&self, query: &str) -> Result<Array2<f32>> {
         self.probe()?;
+        if let Some((remaining, ready)) = &self.first_lookups {
+            let mut remaining = remaining.lock().unwrap();
+            *remaining -= 1;
+            ready.notify_all();
+            let (remaining, _) = ready
+                .wait_timeout_while(remaining, Duration::from_secs(10), |n| *n > 0)
+                .unwrap();
+            ensure!(
+                *remaining == 0,
+                "concurrent lookups did not reach query encoding"
+            );
+        }
         if query == "empty embedding" {
             return Ok(Array2::zeros((0, 2)));
         }
@@ -193,10 +207,14 @@ fn committed_vectors_follow_blob_and_path_across_worktrees_and_rewinds() -> Resu
     f.write("one", b"paired dirty")?;
     fs::remove_file(f.repo.join("two"))?;
     f.write("untracked", b"mild temporary")?;
-    let dirty = locate(&f.repo)?;
-    assert_eq!(dirty[0].0, "one");
-    assert!(dirty.iter().any(|(path, _)| path == "untracked"));
-    assert!(dirty.iter().all(|(path, _)| path != "two"));
+    let dirty = BTreeMap::from_iter(locate(&f.repo)?);
+    assert_eq!(dirty["one"], 2. / 61.);
+    assert_eq!(dirty["untracked"], 1. / 62.);
+    assert_eq!(
+        BTreeMap::from_iter(f.locate(&f.repo, "symptom")?)["untracked"],
+        0.
+    );
+    assert!(!dirty.contains_key("two"));
     assert_eq!(count()?, 7);
     assert_eq!(locate(&linked)?, clean);
     assert_eq!(enc.counts().len(), cached.len() + 2);
@@ -207,6 +225,42 @@ fn committed_vectors_follow_blob_and_path_across_worktrees_and_rewinds() -> Resu
                 r.get::<_, i64>(0)
             })?,
         0
+    );
+    Ok(())
+}
+
+#[test]
+fn linked_worktrees_can_open_a_fresh_cache_together() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("app.rs", b"fn paired() {}")?;
+    f.commit(1, "initial")?;
+    f.git(&["worktree", "add", "--detach", "../linked"], 1)?;
+    let linked = f.repo.with_file_name("linked");
+    let cache = db_path(&f, &f.repo, "semantic.sqlite3")?;
+    assert!(!cache.exists());
+
+    const CALLERS: usize = 8;
+    let enc = FakeEncoder {
+        first_lookups: Some((Mutex::new(CALLERS), Condvar::new())),
+        ..Default::default()
+    };
+    thread::scope(|scope| -> Result<()> {
+        let jobs: Vec<_> = [&f.repo, &linked]
+            .into_iter()
+            .cycle()
+            .take(CALLERS)
+            .map(|path| scope.spawn(|| f.locate_with_encoder(path, "symptom", &enc)))
+            .collect();
+        for job in jobs {
+            assert_eq!(job.join().unwrap()?, [("app.rs".to_owned(), 2. / 61.)]);
+        }
+        Ok(())
+    })?;
+    let db = Connection::open(cache)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM semantic_files", [], |r| r
+            .get::<_, i64>(0))?,
+        1
     );
     Ok(())
 }
@@ -232,6 +286,36 @@ fn sparse_lookup_skips_an_unavailable_committed_blob() -> Result<()> {
             .get::<_, i64>(0))?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn benchmark_semantic_weight_matches_live_on_both_sides_of_a_tie() -> Result<()> {
+    // Both paths share the recency rank. One gets a path vote and the other a semantic vote.
+    // Reversing the path order makes either a heavier or a lighter semantic vote observable.
+    for (lexical, semantic) in [("alpha", "z_sem"), ("zulu", "a_sem")] {
+        let f = Fixture::new()?;
+        f.write(lexical, b"")?;
+        f.commit(1, "initial")?;
+        f.write(semantic, b"paired")?;
+        f.commit(1, "update")?;
+        let enc = FakeEncoder::default();
+        let mut order = [lexical, semantic];
+        order.sort_unstable();
+        let live = f.locate_with_encoder(&f.repo, lexical, &enc)?;
+        assert_eq!(live, order.map(|path| (path.to_owned(), 2. / 61.)));
+        f.write(order[0], b"repaired")?;
+        f.commit(2, lexical)?;
+        let report = f.benchmark_output(&f.repo, &enc)?;
+        assert!(
+            report.lines().any(|line| line == "Scored cases: 1"),
+            "{report}"
+        );
+        assert!(
+            report.lines().any(|line| line == "MRR: 1.000000"),
+            "{report}"
+        );
+    }
     Ok(())
 }
 

@@ -15,6 +15,8 @@ const TOKENIZER: &str = "tokenizer.json";
 const CONFIG: &str = "onnx_config.json";
 const INT8: &str = "model_int8.onnx";
 const FP32: &str = "model.onnx";
+const WEIGHTS: [&str; 2] = [INT8, FP32];
+const MAX_CPU_THREADS: usize = 4;
 const RUNTIME_HELP: &str =
     "Set ORT_DYLIB_PATH to the Linux ONNX Runtime 1.23.x CPU library (libonnxruntime.so).";
 
@@ -90,9 +92,7 @@ impl ModelFiles {
         if !dir.join(TOKENIZER).is_file() || !dir.join(CONFIG).is_file() {
             return None;
         }
-        let weights = [INT8, FP32]
-            .into_iter()
-            .find(|name| dir.join(name).is_file())?;
+        let weights = WEIGHTS.into_iter().find(|name| dir.join(name).is_file())?;
         Some(Self { dir, weights })
     }
 
@@ -141,7 +141,7 @@ fn resolve_model() -> Result<ModelFiles> {
 
     let api = ApiBuilder::from_env().with_progress(false).build()?;
     let info = api.repo(repo).info()?;
-    let weights = [INT8, FP32]
+    let weights = WEIGHTS
         .into_iter()
         .find(|name| info.siblings.iter().any(|f| f.rfilename == *name))
         .context("revision contains neither model_int8.onnx nor model.onnx")?;
@@ -162,6 +162,10 @@ fn resolve_model() -> Result<ModelFiles> {
     })
 }
 
+fn cpu_threads(available: usize) -> usize {
+    available.clamp(1, MAX_CPU_THREADS)
+}
+
 pub struct OnnxEncoder {
     model: Colbert,
     key: String,
@@ -173,8 +177,10 @@ impl OnnxEncoder {
         let files = resolve_model().with_context(|| {
             format!("Cannot load {MODEL}. Check Hugging Face access or cache a snapshot with {TOKENIZER}, {CONFIG}, and {INT8} or {FP32}.")
         })?;
+        let threads = std::thread::available_parallelism().map_or(MAX_CPU_THREADS, |n| n.get());
         let model = Colbert::builder(&files.dir)
             .with_execution_provider(ExecutionProvider::Cpu)
+            .with_threads(cpu_threads(threads))
             .with_quantized(files.weights == INT8)
             .with_batch_size(1)
             .build()
@@ -210,6 +216,11 @@ impl SemanticEncoder for OnnxEncoder {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn cpu_sessions_use_up_to_four_available_threads() {
+        assert_eq!([0, 1, 2, 4, 20].map(cpu_threads), [1, 1, 2, 4, 4]);
+    }
 
     #[test]
     fn explicit_missing_runtime_names_the_path_and_remedy() {

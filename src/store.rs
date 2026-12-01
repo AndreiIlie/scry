@@ -2,10 +2,12 @@ use std::{
     collections::HashSet,
     env, fs,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use crate::git::{Commit, Repository};
@@ -32,11 +34,7 @@ pub fn repo_data_dir(repo: &Repository, data: &Path) -> Result<PathBuf> {
 
 pub fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
     let path = repo_data_dir(repo, data)?.join("scry.sqlite3");
-    let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
-    // Keep the benchmark's history snapshot open while live lookups and imports write.
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS commits (
+    let schema = "CREATE TABLE IF NOT EXISTS commits (
              hash TEXT PRIMARY KEY NOT NULL, committed_at INTEGER NOT NULL, message TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS commit_parents (
@@ -53,9 +51,54 @@ pub fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS stale_ancestry (
              hash TEXT PRIMARY KEY, refresh_root INTEGER NOT NULL
-         ) WITHOUT ROWID;",
-    )?;
-    db.execute_batch(crate::history::SCHEMA)?;
+         ) WITHOUT ROWID;";
+    open_wal(&path, &[schema, crate::history::SCHEMA])
+}
+
+fn initialize(db: &Connection, schemas: &[&str]) -> rusqlite::Result<bool> {
+    let read_mode = |sql| db.query_row(sql, [], |row| row.get::<_, String>(0));
+    if !read_mode("PRAGMA journal_mode")?.eq_ignore_ascii_case("wal")
+        && !read_mode("PRAGMA journal_mode = WAL")?.eq_ignore_ascii_case("wal")
+    {
+        return Ok(false);
+    }
+    for sql in schemas {
+        db.execute_batch(sql)?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn open_wal(path: &Path, schemas: &[&str]) -> Result<Connection> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // Concurrent first opens can both hold a read lock before upgrading to WAL.
+    // Retry initialization with a single deadline across all its statements.
+    db.busy_timeout(Duration::ZERO)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut pause = Duration::from_millis(2);
+    loop {
+        match initialize(&db, schemas) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("initializing {}", path.display()));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "timed out initializing {} in WAL mode",
+            path.display()
+        );
+        thread::sleep(pause.min(remaining));
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+    db.busy_timeout(TIMEOUT)?;
     Ok(db)
 }
 
