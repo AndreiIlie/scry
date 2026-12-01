@@ -1,17 +1,8 @@
-mod benchmark;
-pub mod git;
-pub mod history;
-mod index;
-pub mod rank;
-pub mod store;
-
-use std::{
-    io::{self, Write},
-    path::PathBuf,
-};
+use std::{io, path::PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use scry::{git::Repository, semantic::OnnxEncoder};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -36,32 +27,21 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let repo = match cli.repo {
-        Some(path) => git::Repository::open(&path)?,
-        None => git::Repository::current()?,
+        Some(path) => Repository::open(&path)?,
+        None => Repository::current()?,
     };
-    let mut db = store::open(&repo)?;
+    let data_dir = scry::store::data_root()?;
     match cli.command {
-        Command::Import { file } => history::import(&mut db, &file),
-        Command::Locate { query } => {
-            let head = repo.head()?;
-            store::mine(&mut db, &repo, &head)?;
-            let paths = rank::live(&repo, &mut db, &head, &query)?;
-            let mut out = io::stdout().lock();
-            for entry in paths.iter().take(10) {
-                write!(out, "{}\t", entry.score)?;
-                if entry.path.iter().any(u8::is_ascii_control) || entry.path.starts_with(b"\"") {
-                    write!(out, "\"{}\"", entry.path.escape_ascii())?;
-                } else {
-                    out.write_all(&entry.path)?;
-                }
-                writeln!(out)?;
-            }
-            Ok(())
-        }
+        Command::Import { file } => scry::run_import(&repo, &data_dir, &file),
+        Command::Locate { query } => scry::run_locate(
+            &repo,
+            &data_dir,
+            &query,
+            &OnnxEncoder::load()?,
+            io::stdout().lock(),
+        ),
         Command::Benchmark => {
-            let head = repo.head()?;
-            store::mine(&mut db, &repo, &head)?;
-            benchmark::evaluate(&repo, &mut db, &head)?.write(io::stdout().lock())
+            scry::run_benchmark(&repo, &data_dir, &OnnxEncoder::load()?, io::stdout().lock())
         }
     }
 }

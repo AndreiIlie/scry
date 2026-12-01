@@ -1,15 +1,23 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
 };
 
 use anyhow::Result;
+use ndarray::Array2;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
-    git::{Repository, TreeDelta},
+    git::{Entry, Repository, TreeDelta},
     history::FixLinks,
     index,
+    semantic::{
+        FileChunks, SemanticEncoder,
+        cache::{ActiveFiles, SemanticCache, encode_worktree},
+        maxsim,
+    },
 };
 
 mod history;
@@ -29,6 +37,9 @@ pub(crate) struct BenchmarkRanker<'a> {
     index: Connection,
     touches: TouchHistory<'a>,
     changes: ChangeHistory<'a>,
+    semantic_cache: Option<SemanticCache>,
+    active_semantic: ActiveFiles,
+    encoder: &'a dyn SemanticEncoder,
 }
 
 impl<'a> BenchmarkRanker<'a> {
@@ -36,6 +47,8 @@ impl<'a> BenchmarkRanker<'a> {
         repo: &'a Repository,
         history: &'a Connection,
         links: &'a FixLinks<'a>,
+        semantic_cache: Option<SemanticCache>,
+        encoder: &'a dyn SemanticEncoder,
     ) -> Result<Self> {
         let index = Connection::open_in_memory()?;
         index::create_schema(&index)?;
@@ -46,6 +59,9 @@ impl<'a> BenchmarkRanker<'a> {
             index,
             touches: TouchHistory::new(links.commits, &links.by_hash),
             changes: ChangeHistory::new(links),
+            semantic_cache,
+            active_semantic: ActiveFiles::new(),
+            encoder,
         })
     }
 
@@ -59,33 +75,89 @@ impl<'a> BenchmarkRanker<'a> {
         delta: Option<TreeDelta<'_>>,
     ) -> Result<Vec<RankedPath>> {
         let tx = self.index.transaction()?;
-        index::refresh(&tx, self.repo, revision, delta, None)?;
+        index::refresh(&tx, self.repo, revision, delta, None, |reset, changes| {
+            let (Some(cache), Some(model)) = (&mut self.semantic_cache, self.encoder.model_key())
+            else {
+                return Ok(());
+            };
+            if reset {
+                self.active_semantic.clear();
+            }
+            for change in changes {
+                if let Some(old) = &change.old
+                    && !change.new.as_ref().is_some_and(|new| {
+                        new.is_blob && new.path == old.path && new.oid == old.oid
+                    })
+                {
+                    self.active_semantic.remove(&old.path);
+                }
+            }
+            let added = changes
+                .iter()
+                .filter_map(|c| c.new.as_ref())
+                .filter(|e| e.is_blob);
+            cache.load_committed(
+                self.repo,
+                model,
+                self.encoder,
+                added,
+                &mut self.active_semantic,
+            )
+        })?;
         let changes = self.touches.select(self.history, revision)?;
         self.changes
             .select(&tx, fix_time, &changes, |i| self.touches.contains(i))?;
-        let result = score(&tx, query, HistoryScope::Benchmark(&mut self.touches))?;
+        let mut scores = lexical_scores(&tx, query, HistoryScope::Benchmark(&mut self.touches))?;
         tx.commit()?;
-        Ok(result)
+        if self.semantic_cache.is_some() && !query.trim().is_empty() {
+            let embedding = self.encoder.encode_query(query)?;
+            if embedding.nrows() > 0 {
+                let files: Vec<_> = self
+                    .active_semantic
+                    .iter()
+                    .map(|(path, (_, chunks))| (path.clone(), chunks.clone()))
+                    .collect();
+                fuse_semantic(&mut scores, &embedding, &files);
+            }
+        }
+        Ok(ranked(scores))
     }
 }
 
 /// Hold the same snapshot through refresh and scoring, including when a
 /// different worktree shares this database. Only the committed refresh persists.
-pub fn live(
+pub(crate) fn live(
     repo: &Repository,
     db: &mut Connection,
     head: &str,
     query: &str,
+    root: &Path,
+    encoder: &dyn SemanticEncoder,
 ) -> Result<Vec<RankedPath>> {
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     history::refresh_live(&tx, head)?;
     index::create_schema(&tx)?;
     let changes = repo.worktree_changes(head)?;
     let mut files = tx.savepoint()?;
-    let complete = index::refresh(&files, repo, head, None, Some(&changes))?;
+    let complete = index::refresh(&files, repo, head, None, Some(&changes), |_, _| Ok(()))?;
     let mut overlay = files.savepoint()?;
-    index::overlay(&overlay, changes)?;
-    let result = score(&overlay, query, HistoryScope::Live(head))?;
+    index::overlay(&overlay, &changes)?;
+    let mut scores = lexical_scores(&overlay, query, HistoryScope::Live(head))?;
+    let model = encoder.model_key().filter(|_| !query.trim().is_empty());
+    // Overlay rows have a NULL blob; deleted and sparse omitted paths have no row.
+    let mut committed = Vec::new();
+    if model.is_some() {
+        committed = overlay
+            .prepare("SELECT path, blob FROM files WHERE blob IS NOT NULL")?
+            .query_map([], |r| {
+                Ok(Entry {
+                    path: r.get(0)?,
+                    oid: r.get(1)?,
+                    is_blob: true,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
     overlay.rollback()?;
     overlay.commit()?; // RELEASE the rolled-back savepoint.
     if !complete {
@@ -93,11 +165,34 @@ pub fn live(
     }
     files.commit()?;
     tx.commit()?;
-    Ok(result)
+    if let Some(model) = model {
+        let embedding = encoder.encode_query(query)?;
+        if embedding.nrows() > 0 {
+            let mut active = ActiveFiles::new();
+            let mut cache = SemanticCache::open_at(repo, root)?;
+            cache.load_committed(repo, model, encoder, committed.iter(), &mut active)?;
+            let mut files: Vec<_> = active
+                .into_iter()
+                .map(|(path, (_, chunks))| (path, chunks))
+                .collect();
+            encode_worktree(changes, encoder, &mut files)?;
+            fuse_semantic(&mut scores, &embedding, &files);
+        }
+    }
+    Ok(ranked(scores))
 }
 
-type Scores = BTreeMap<Vec<u8>, [f64; 5]>;
+type Scores = BTreeMap<Vec<u8>, [f64; 6]>;
 type PathTouch = (Vec<u8>, i64, i64); // Path, latest timestamp, and commits shared with the seed.
+
+fn fuse_semantic(scores: &mut Scores, query: &Array2<f32>, files: &[(Vec<u8>, Arc<FileChunks>)]) {
+    fuse(
+        scores,
+        5,
+        maxsim::score_files(&query.view(), files),
+        |a, b| b.total_cmp(a),
+    );
+}
 
 /// Equal values occupy the same position in a signal's sorted list.
 fn fuse<T>(
@@ -174,7 +269,7 @@ enum HistoryScope<'a, 'graph> {
     Benchmark(&'a mut TouchHistory<'graph>),
 }
 
-fn score(index_db: &Connection, text: &str, scope: HistoryScope) -> Result<Vec<RankedPath>> {
+fn lexical_scores(index_db: &Connection, text: &str, scope: HistoryScope) -> Result<Scores> {
     let text = text.to_lowercase();
     let query = Query {
         text: &text,
@@ -182,7 +277,7 @@ fn score(index_db: &Connection, text: &str, scope: HistoryScope) -> Result<Vec<R
     };
     let mut scores: Scores = index_db
         .prepare("SELECT path FROM files")?
-        .query_map([], |row| Ok((row.get(0)?, [0.0; 5])))?
+        .query_map([], |row| Ok((row.get(0)?, [0.0; 6])))?
         .collect::<rusqlite::Result<_>>()?;
 
     if !query.terms.is_empty() {
@@ -244,6 +339,10 @@ fn score(index_db: &Connection, text: &str, scope: HistoryScope) -> Result<Vec<R
     fuse(&mut scores, 2, recency, |a, b| b.cmp(a));
     fuse(&mut scores, 3, cochange, |a, b| b.cmp(a));
 
+    Ok(scores)
+}
+
+fn ranked(scores: Scores) -> Vec<RankedPath> {
     let mut ranked: Vec<_> = scores
         .into_iter()
         .map(|(path, mut votes)| {
@@ -260,7 +359,7 @@ fn score(index_db: &Connection, text: &str, scope: HistoryScope) -> Result<Vec<R
             .total_cmp(&a.score)
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok(ranked)
+    ranked
 }
 
 fn live_touches(

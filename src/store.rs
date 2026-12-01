@@ -1,4 +1,8 @@
-use std::{collections::HashSet, env, fs, path::Path};
+use std::{
+    collections::HashSet,
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -10,16 +14,24 @@ use crate::git::{Commit, Repository};
 mod tests;
 
 pub fn open(repo: &Repository) -> Result<Connection> {
-    let home = env::var_os("HOME").context("HOME is unset")?;
-    open_at(repo, &Path::new(&home).join(".local/share/scry"))
+    open_at(repo, &data_root()?)
 }
 
-fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
+pub fn data_root() -> Result<PathBuf> {
+    let home = env::var_os("HOME").context("HOME is unset")?;
+    Ok(Path::new(&home).join(".local/share/scry"))
+}
+
+pub fn repo_data_dir(repo: &Repository, data: &Path) -> Result<PathBuf> {
     let key = Sha256::digest(repo.common_dir().as_os_str().as_encoded_bytes());
     let directory = data.join(format!("{key:x}"));
     fs::create_dir_all(&directory)
         .with_context(|| format!("creating database directory {}", directory.display()))?;
-    let path = directory.join("scry.sqlite3");
+    Ok(directory)
+}
+
+pub fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
+    let path = repo_data_dir(repo, data)?.join("scry.sqlite3");
     let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
     // Keep the benchmark's history snapshot open while live lookups and imports write.
     db.pragma_update(None, "journal_mode", "WAL")?;

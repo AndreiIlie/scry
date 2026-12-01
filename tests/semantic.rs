@@ -1,0 +1,353 @@
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+    time::Duration,
+};
+
+use anyhow::Result;
+use common::Fixture;
+use ndarray::{Array2, array};
+use rusqlite::Connection;
+use scry::{git::Repository, semantic::SemanticEncoder, store};
+
+#[derive(Default)]
+struct FakeEncoder {
+    documents: Mutex<BTreeMap<String, usize>>,
+    writer_probe: Option<PathBuf>,
+}
+
+impl FakeEncoder {
+    fn probe(&self) -> Result<()> {
+        if let Some(path) = &self.writer_probe {
+            let other = Connection::open(path)?;
+            other.busy_timeout(Duration::ZERO)?;
+            other.execute_batch(
+                "BEGIN IMMEDIATE; UPDATE commits SET message = message WHERE 0; ROLLBACK",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn counts(&self) -> BTreeMap<String, usize> {
+        self.documents.lock().unwrap().clone()
+    }
+}
+
+impl SemanticEncoder for FakeEncoder {
+    fn model_key(&self) -> Option<&str> {
+        Some("fixture-model")
+    }
+
+    fn encode_query(&self, query: &str) -> Result<Array2<f32>> {
+        self.probe()?;
+        if query == "empty embedding" {
+            return Ok(Array2::zeros((0, 2)));
+        }
+        Ok(array![[1., 0.], [0., 1.]])
+    }
+
+    fn encode_documents(&self, texts: &[&str]) -> Result<Vec<Array2<f32>>> {
+        self.probe()?;
+        assert!((1..=64).contains(&texts.len()));
+        let mut counts = self.documents.lock().unwrap();
+        Ok(texts
+            .iter()
+            .map(|text| {
+                *counts.entry((*text).to_owned()).or_default() += 1;
+                let (_, body) = text.split_once("\n\n").unwrap();
+                let strength = if body.contains("paired") {
+                    4.
+                } else if body.contains("mild") {
+                    2.
+                } else {
+                    1.
+                };
+                array![[strength, 0.], [0., strength]]
+            })
+            .collect())
+    }
+}
+
+fn db_path(f: &Fixture, repo: &Path, name: &str) -> Result<PathBuf> {
+    Ok(store::repo_data_dir(&Repository::open(repo)?, &f.data_root())?.join(name))
+}
+
+#[test]
+fn semantic_vote_uses_best_chunk_competition_ties_and_the_lexical_seed() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("anchor", b"elsewhere")?;
+    f.write("peer.bin", &[0])?;
+    f.commit(1, "initial")?;
+    f.write("x.rs", b"fn paired() {}")?;
+    f.write("y.py", b"def paired(): pass")?;
+    // Summing these mildly matching chunks would put this file ahead of both strong matches.
+    let long = (0..100)
+        .map(|i| format!("mild {i} {}\n\n", "w".repeat(1150)))
+        .collect::<String>();
+    f.write("many.txt", long.as_bytes())?;
+    f.commit(1, "update")?;
+    let enc = FakeEncoder::default();
+    for query in ["symptom", "anchor"] {
+        let baseline = BTreeMap::from_iter(f.locate(&f.repo, query)?);
+        let ranked = f.locate_with_encoder(&f.repo, query, &enc)?;
+        if query == "symptom" {
+            assert_eq!(ranked[0].0, "x.rs");
+            assert_eq!(ranked[1].0, "y.py");
+        }
+        for (path, actual) in ranked {
+            let vote = match path.as_str() {
+                "x.rs" | "y.py" => 1. / 61.,
+                "many.txt" => 1. / 63.,
+                "anchor" => 1. / 64.,
+                "peer.bin" => 0.,
+                _ => unreachable!(),
+            };
+            assert!(
+                (actual - (baseline[&path] + vote)).abs() < 1e-14,
+                "{query} {path} {actual}"
+            );
+        }
+    }
+    let counts = enc.counts();
+    assert!(
+        counts
+            .keys()
+            .filter(|s| s.starts_with("File: many.txt\n"))
+            .count()
+            > 64
+    );
+    assert!(counts.values().all(|n| *n == 1));
+    Ok(())
+}
+
+#[test]
+fn committed_vectors_follow_blob_and_path_across_worktrees_and_rewinds() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("one", b"original")?;
+    f.write("two", b"paired")?;
+    for (name, body) in [
+        ("binary", &b"x\0y"[..]),
+        ("invalid", &[0xff]),
+        ("blank", b" \n"),
+    ] {
+        f.write(name, body)?;
+    }
+    f.commit(1, "initial")?;
+    let root = f.git(&["rev-parse", "HEAD"], 1)?;
+    let enc = FakeEncoder {
+        writer_probe: Some(db_path(&f, &f.repo, "scry.sqlite3")?),
+        ..Default::default()
+    };
+    let locate = |repo: &Path| f.locate_with_encoder(repo, "symptom", &enc);
+    let semantic = db_path(&f, &f.repo, "semantic.sqlite3")?;
+    for query in ["  ", "empty embedding"] {
+        assert_eq!(
+            f.locate_with_encoder(&f.repo, query, &enc)?,
+            f.locate(&f.repo, query)?
+        );
+        assert!(enc.counts().is_empty());
+        assert!(!semantic.exists());
+    }
+    let clean = locate(&f.repo)?;
+    assert_eq!(locate(&f.repo)?, clean);
+    let db = Connection::open(semantic)?;
+    let count = || {
+        db.query_row("SELECT count(*) FROM semantic_files", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    assert_eq!(count()?, 5);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM semantic_files WHERE chunks = X'00000000'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        3
+    );
+    f.git(&["worktree", "add", "--detach", "../linked"], 1)?;
+    let linked = f.repo.with_file_name("linked");
+    f.git(&["mv", "one", "renamed"], 2)?;
+    f.write("two", b"mild")?;
+    f.commit(2, "update")?;
+    locate(&f.repo)?;
+    assert_eq!(count()?, 7);
+    let cached = enc.counts();
+    assert_eq!(cached.len(), 4);
+    assert!(cached.values().all(|n| *n == 1));
+    assert!(
+        cached
+            .keys()
+            .any(|s| s.starts_with("File: renamed\n") && s.ends_with("original"))
+    );
+    assert_eq!(locate(&linked)?, clean);
+    f.git(&["switch", "--detach", &root], 2)?;
+    assert_eq!(locate(&f.repo)?, clean);
+    assert_eq!(enc.counts(), cached);
+
+    f.write("one", b"paired dirty")?;
+    fs::remove_file(f.repo.join("two"))?;
+    f.write("untracked", b"mild temporary")?;
+    let dirty = locate(&f.repo)?;
+    assert_eq!(dirty[0].0, "one");
+    assert!(dirty.iter().any(|(path, _)| path == "untracked"));
+    assert!(dirty.iter().all(|(path, _)| path != "two"));
+    assert_eq!(count()?, 7);
+    assert_eq!(locate(&linked)?, clean);
+    assert_eq!(enc.counts().len(), cached.len() + 2);
+    // Inspect the lexical cache too: its committed snapshot survived the dirty lookup.
+    assert_eq!(
+        f.db()?
+            .query_row("SELECT count(*) FROM files WHERE blob IS NULL", [], |r| {
+                r.get::<_, i64>(0)
+            })?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn sparse_lookup_skips_an_unavailable_committed_blob() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("src/visible", b"mild")?;
+    f.write("docs/hidden", b"paired")?;
+    f.commit(1, "initial")?;
+    let oid = f.git(&["rev-parse", "HEAD:docs/hidden"], 1)?;
+    f.git(&["sparse-checkout", "set", "--cone", "src"], 1)?;
+    assert!(!f.repo.join("docs/hidden").exists());
+    let object = f.repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    fs::rename(object, f.home.join("offline-blob"))?;
+    let enc = FakeEncoder::default();
+    let ranked = f.locate_with_encoder(&f.repo, "symptom", &enc)?;
+    assert_eq!(ranked, [("src/visible".to_owned(), 2. / 61.)]);
+    assert_eq!(enc.counts().len(), 1);
+    let db = Connection::open(db_path(&f, &f.repo, "semantic.sqlite3")?)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM semantic_files", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn benchmark_uses_only_the_parent_vectors_after_a_backdated_descendant() -> Result<()> {
+    let f = Fixture::new()?;
+    for i in 0..6 {
+        f.write(&format!("a{i}"), b"plain")?;
+    }
+    f.write("z", b"paired")?;
+    f.commit(1, "initial")?;
+    let parent = f.git(&["rev-parse", "HEAD"], 1)?;
+    let enc = FakeEncoder::default();
+    let query = "symptom";
+    let clean = f.locate_with_encoder(&f.repo, query, &enc)?;
+    assert_eq!(clean[0], ("z".to_owned(), 2. / 61.));
+    assert_eq!(f.locate(&f.repo, query)?[6].0, "z");
+
+    f.write("z", b"plain repaired")?;
+    f.commit(6, query)?;
+    f.write("future", b"paired future")?;
+    f.commit(7, "update")?;
+    f.write("added", b"later")?;
+    f.commit(2, "historical regression")?; // Scores the future tree first, then skips its added path.
+    f.write("z", b"dirty now")?;
+    f.write("untracked", b"paired dirty")?;
+    let report = f.benchmark_output(&f.repo, &enc)?;
+    for line in [
+        "Scored cases: 1",
+        "Recall@5: 1.000000",
+        "Recall@10: 1.000000",
+        "MRR: 1.000000",
+        "  no eligible parent paths: 1",
+    ] {
+        assert!(report.lines().any(|s| s == line), "{report}");
+    }
+    let counts = enc.counts();
+    assert_eq!(counts.len(), 9); // Seven parent blobs, plus the replacement and future path.
+    assert!(counts.values().all(|n| *n == 1));
+    assert!(counts.keys().all(|s| !s.contains("dirty")));
+    f.git(&["worktree", "add", "--detach", "../linked", &parent], 7)?;
+    assert_eq!(
+        f.locate_with_encoder(&f.repo.with_file_name("linked"), query, &enc)?,
+        clean
+    );
+    assert_eq!(enc.counts(), counts);
+    Ok(())
+}
+
+#[test]
+fn semantic_votes_preserve_the_benchmark_wording_cutoff() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("a", b"one")?;
+    f.commit(12, "initial")?;
+    f.write("b", b"two")?;
+    f.commit(12, "update")?;
+    let parent = f.git(&["rev-parse", "HEAD"], 12)?;
+    f.write("b", b"repaired")?;
+    f.commit(8, "quartz")?;
+    f.git(&["worktree", "add", "--detach", "../linked", &parent], 8)?;
+    let linked = f.repo.with_file_name("linked");
+    let enc = FakeEncoder::default();
+    let snapshots = f.home.join("wording.jsonl");
+    let import = |day: u8, title: &str| -> Result<()> {
+        let record = serde_json::json!({
+            "kind": "issue", "id": "#12", "fix_commit": parent,
+            "text_at": format!("2001-01-{day:02}T00:00:00Z"), "title": title,
+        });
+        fs::write(&snapshots, record.to_string())?;
+        f.scry(&f.repo, &["import", snapshots.to_str().unwrap()])?;
+        Ok(())
+    };
+    import(3, "other symptom")?;
+    import(9, "quartz")?;
+    // Both files receive the same semantic vote. Only live history sees day nine's wording.
+    let live = f.locate_with_encoder(&linked, "quartz", &enc)?;
+    assert_eq!(live[0].0, "b");
+    for (path, baseline) in f.locate(&linked, "quartz")? {
+        let actual = live.iter().find(|(p, _)| p == &path).unwrap().1;
+        assert!((actual - baseline - 1. / 61.).abs() < 1e-14);
+    }
+    assert!(f.benchmark_output(&f.repo, &enc)?.contains("MRR: 0.500000"));
+    import(7, "quartz")?;
+    assert!(f.benchmark_output(&f.repo, &enc)?.contains("MRR: 1.000000"));
+    assert!(enc.counts().values().all(|n| *n == 1));
+    Ok(())
+}
+
+#[test]
+fn both_ranking_commands_report_the_missing_cpu_runtime_before_model_download() -> Result<()> {
+    let f = Fixture::new()?;
+    let missing = f.home.join("missing-runtime.so");
+    let hf = f.home.join("hf");
+    let import = f.home.join("empty.jsonl");
+    fs::write(&import, "")?;
+    f.scry(&f.repo, &["import", import.to_str().unwrap()])?;
+    for args in [&["benchmark"][..], &["locate", "query"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scry"))
+            .env("HOME", &f.home)
+            .env("HF_HOME", &hf)
+            .env("ORT_DYLIB_PATH", &missing)
+            .arg("--repo")
+            .arg(&f.repo)
+            .args(args)
+            .output()?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        for required in [
+            "ORT_DYLIB_PATH",
+            "libonnxruntime.so",
+            missing.to_str().unwrap(),
+        ] {
+            assert!(error.contains(required), "{error}");
+        }
+        assert!(!error.contains("panicked"), "{error}");
+        assert!(!hf.exists());
+    }
+    Ok(())
+}

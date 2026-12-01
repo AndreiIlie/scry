@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::git::{Repository, TreeDelta, WorktreeChanges};
+use crate::git::{Change, Repository, TreeDelta, WorktreeChanges};
 
 pub(super) fn create_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -16,6 +16,8 @@ pub(super) fn create_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A completed revision change passes the applied delta to the caller. A reset
+/// replaces the entire previous tree, including paths absent from the delta.
 /// Returns false when a missing blob is covered by the working-tree overlay.
 /// That view can be scored, then the caller must roll back the incomplete refresh.
 pub(super) fn refresh(
@@ -24,6 +26,7 @@ pub(super) fn refresh(
     revision: &str,
     delta: Option<TreeDelta<'_>>,
     worktree: Option<&WorktreeChanges>,
+    applied: impl FnOnce(bool, &[Change]) -> Result<()>,
 ) -> Result<bool> {
     let previous: Option<String> = db
         .query_row("SELECT revision FROM index_state WHERE id = 1", [], |row| {
@@ -35,6 +38,7 @@ pub(super) fn refresh(
     }
 
     let fetched;
+    let mut reset = previous.is_none();
     let changes = if let Some(delta) =
         delta.filter(|d| Some(d.base) == previous.as_deref() && d.tip == revision)
     {
@@ -47,6 +51,7 @@ pub(super) fn refresh(
                     .compare_trees(None, revision, false)
                     .with_context(|| error)?;
                 db.execute_batch("DELETE FROM file_fts; DELETE FROM files;")?;
+                reset = true;
                 tree
             }
             changes => changes?,
@@ -76,6 +81,7 @@ pub(super) fn refresh(
         Ok(())
     })?;
     if complete {
+        applied(reset, changes)?;
         db.execute(
             "INSERT OR REPLACE INTO index_state(id, revision) VALUES (1, ?)",
             [revision],
@@ -84,11 +90,11 @@ pub(super) fn refresh(
     Ok(complete)
 }
 
-pub(super) fn overlay(db: &Connection, changes: WorktreeChanges) -> Result<()> {
+pub(super) fn overlay(db: &Connection, changes: &WorktreeChanges) -> Result<()> {
     for (path, contents) in changes {
-        remove(db, &path)?;
+        remove(db, path)?;
         if let Some(contents) = contents {
-            insert(db, &path, None, &contents)?;
+            insert(db, path, None, contents)?;
         }
     }
     Ok(())

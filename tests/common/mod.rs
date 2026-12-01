@@ -6,6 +6,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
+use scry::{
+    git::Repository,
+    semantic::{DisabledEncoder, SemanticEncoder},
+};
 use tempfile::{TempDir, tempdir};
 
 pub struct Fixture {
@@ -70,6 +74,7 @@ impl Fixture {
     pub fn scry(&self, repo: &Path, args: &[&str]) -> Result<String> {
         let output = Command::new(env!("CARGO_BIN_EXE_scry"))
             .env("HOME", &self.home)
+            .env("ORT_DYLIB_PATH", self.home.join("missing-runtime.so"))
             .arg("--repo")
             .arg(repo)
             .args(args)
@@ -82,14 +87,46 @@ impl Fixture {
         Ok(String::from_utf8(output.stdout)?)
     }
 
-    pub fn locate(&self, repo: &Path, query: &str) -> Result<Vec<(String, f64)>> {
-        self.scry(repo, &["locate", query])?
+    pub fn data_root(&self) -> PathBuf {
+        self.home.join(".local/share/scry")
+    }
+
+    pub fn locate_with_encoder(
+        &self,
+        repo: &Path,
+        query: &str,
+        encoder: &dyn SemanticEncoder,
+    ) -> Result<Vec<(String, f64)>> {
+        let mut out = Vec::new();
+        scry::run_locate(
+            &Repository::open(repo)?,
+            &self.data_root(),
+            query,
+            encoder,
+            &mut out,
+        )?;
+        String::from_utf8(out)?
             .lines()
             .map(|line| {
                 let (score, path) = line.split_once('\t').context("missing score")?;
                 Ok((path.to_owned(), score.parse()?))
             })
             .collect()
+    }
+
+    pub fn benchmark_output(&self, repo: &Path, encoder: &dyn SemanticEncoder) -> Result<String> {
+        let mut out = Vec::new();
+        scry::run_benchmark(
+            &Repository::open(repo)?,
+            &self.data_root(),
+            encoder,
+            &mut out,
+        )?;
+        Ok(String::from_utf8(out)?)
+    }
+
+    pub fn locate(&self, repo: &Path, query: &str) -> Result<Vec<(String, f64)>> {
+        self.locate_with_encoder(repo, query, &DisabledEncoder)
     }
 
     pub fn db(&self) -> Result<Connection> {

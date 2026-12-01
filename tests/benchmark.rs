@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 impl Fixture {
     fn benchmark(&self) -> Result<String> {
-        self.scry(&self.repo, &["benchmark"])
+        self.benchmark_output(&self.repo, &scry::semantic::DisabledEncoder)
     }
 
     fn import(&self, rows: &[Value]) -> Result<()> {

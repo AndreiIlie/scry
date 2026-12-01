@@ -12,6 +12,7 @@ use crate::{
     git::{Change, Repository, TreeDelta},
     history,
     rank::{self, RankedPath},
+    semantic::{SemanticEncoder, cache::SemanticCache},
     store,
 };
 
@@ -133,7 +134,13 @@ impl Report {
     }
 }
 
-pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Result<Report> {
+pub(crate) fn evaluate(
+    repo: &Repository,
+    db: &mut Connection,
+    head: &str,
+    semantic_cache: Option<SemanticCache>,
+    encoder: &dyn SemanticEncoder,
+) -> Result<Report> {
     let history = db.transaction()?;
     let mut commits = store::reachable(&history, head)?;
     commits.sort_unstable_by(|a, b| {
@@ -148,7 +155,7 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
     report.skip("ambiguous fix link", imports.ambiguous_link);
     report.skip("missing pre-fix text", imports.missing_pre_fix_text);
 
-    let mut ranker = rank::BenchmarkRanker::new(repo, &history, &links)?;
+    let mut ranker = rank::BenchmarkRanker::new(repo, &history, &links, semantic_cache, encoder)?;
     let mut touched_paths =
         history.prepare("SELECT count(*) FROM commit_paths WHERE commit_hash = ?")?;
     let mut previous: Option<(&str, &str, Vec<Change>)> = None;

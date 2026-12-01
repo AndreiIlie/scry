@@ -154,7 +154,7 @@ fn offline_sparse_lookup_preserves_the_complete_index_until_expansion() -> Resul
     let cached: String = db.query_row("SELECT content FROM file_fts", [], |r| r.get(0))?;
     assert_eq!(cached, "iris");
     assert!(
-        f.scry(&clone, &["benchmark"])
+        f.benchmark_output(&clone, &scry::semantic::DisabledEncoder)
             .unwrap_err()
             .to_string()
             .contains(&excluded)
@@ -169,7 +169,7 @@ fn offline_sparse_lookup_preserves_the_complete_index_until_expansion() -> Resul
     assert_eq!(paths.len(), 2);
     assert_eq!(indexed()?, tip);
     assert!(
-        f.scry(&clone, &["benchmark"])?
+        f.benchmark_output(&clone, &scry::semantic::DisabledEncoder)?
             .contains("Git-message cases: 1")
     );
     Ok(())
