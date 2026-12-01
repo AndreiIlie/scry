@@ -128,14 +128,13 @@ fn closing_references<'a>(
     })
 }
 
-/// Pass the commits reachable from the benchmark's pinned HEAD to resolve its imported cases.
-pub fn resolve(db: &mut Connection, commits: &[Commit]) -> Result<ImportedCases> {
+/// Read imports in the same snapshot as the benchmark's pinned commit graph.
+pub fn resolve(db: &Connection, commits: &[Commit]) -> Result<ImportedCases> {
     let mut cases = ImportedCases::default();
     let reachable: HashMap<_, _> = commits.iter().map(|c| (c.hash.as_str(), c)).collect();
-    let tx = db.transaction()?;
     let mut items = BTreeMap::<(String, String), HashSet<&str>>::new();
     {
-        let mut stmt = tx.prepare("SELECT DISTINCT kind, id, fix_commit FROM issue_history")?;
+        let mut stmt = db.prepare("SELECT DISTINCT kind, id, fix_commit FROM issue_history")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let explicit = items.entry((row.get(0)?, row.get(1)?)).or_default();
@@ -160,7 +159,7 @@ pub fn resolve(db: &mut Connection, commits: &[Commit]) -> Result<ImportedCases>
         }
     }
 
-    let mut latest = tx.prepare(
+    let mut latest = db.prepare(
         "SELECT title, body FROM issue_history
          WHERE kind = ? AND id = ? AND text_at < ?
          ORDER BY text_at DESC, subsecond DESC LIMIT 1",

@@ -134,20 +134,21 @@ impl Report {
 }
 
 pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Result<Report> {
-    let mut commits = store::reachable(db, head)?;
+    let history = db.transaction()?;
+    let mut commits = store::reachable(&history, head)?;
     commits.sort_unstable_by(|a, b| {
         a.committed_at
             .cmp(&b.committed_at)
             .then_with(|| a.hash.cmp(&b.hash))
     });
-    let imports = history::resolve(db, &commits)?;
+    let imports = history::resolve(&history, &commits)?;
     let mut report = Report::default();
     report.skip("missing fix link", imports.missing_link);
     report.skip("ambiguous fix link", imports.ambiguous_link);
     report.skip("missing pre-fix text", imports.missing_pre_fix_text);
 
-    let mut scratch = Connection::open_in_memory()?;
-    for commit in commits {
+    let mut ranker = rank::BenchmarkRanker::new(repo, &history, &commits)?;
+    for commit in &commits {
         let imported = imports.by_fix.get(&commit.hash);
         let Some(parent) = commit.parents.first() else {
             report.skip("no first parent", imported.map_or(1, Vec::len));
@@ -161,7 +162,7 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
                 report.skip("merge commit", 1);
                 continue;
             }
-            if !substantive(repo.message_without_trailers(&commit)?) {
+            if !substantive(repo.message_without_trailers(commit)?) {
                 report.skip("trivial commit message", 1);
                 continue;
             }
@@ -174,7 +175,7 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
             std::slice::from_ref(&commit.message)
         };
         for query in queries {
-            let ranked = rank::at_commit(repo, db, &mut scratch, parent, query)?;
+            let ranked = ranker.at_commit(parent, query, None)?;
             let delta = match &changes {
                 Some(delta) => delta,
                 None => changes.insert(repo.changes(Some(parent), &commit.hash)?),

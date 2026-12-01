@@ -83,3 +83,16 @@ fn working_tree_edits_are_query_local_and_reverts_restore_scores() -> Result<()>
     assert_eq!(fixture.locate(&fixture.repo, "helium")?, clean);
     Ok(())
 }
+
+#[test]
+fn current_directory_prefix_preserves_the_full_path_match() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("docs/core.rs", b"alpha")?;
+    f.commit(1, "Document alpha")?;
+    f.write("src/core.rs", b"beta")?;
+    f.commit(1, "Implement beta")?;
+    let plain = f.locate(&f.repo, "src/core.rs")?;
+    assert_eq!(plain[0].0, "src/core.rs");
+    assert_eq!(f.locate(&f.repo, "./src/core.rs")?, plain);
+    Ok(())
+}

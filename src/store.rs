@@ -21,6 +21,8 @@ fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
         .with_context(|| format!("creating database directory {}", directory.display()))?;
     let path = directory.join("scry.sqlite3");
     let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    // Keep the benchmark's history snapshot open while live lookups and imports write.
+    db.pragma_update(None, "journal_mode", "WAL")?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS commits (
              hash TEXT PRIMARY KEY NOT NULL, committed_at INTEGER NOT NULL, message TEXT NOT NULL

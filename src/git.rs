@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    fs, io,
+    fs,
+    io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     str,
 };
 
@@ -37,6 +38,13 @@ pub struct Change {
     pub new: Option<Entry>,
 }
 
+/// A previously read two-tree comparison, including the direction of the diff.
+pub(crate) struct TreeDelta<'a> {
+    pub base: &'a str,
+    pub tip: &'a str,
+    pub changes: &'a [Change],
+}
+
 #[derive(Debug)]
 struct Git {
     root: PathBuf,
@@ -44,12 +52,12 @@ struct Git {
 }
 
 impl Git {
-    fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         for name in &self.clear_env {
             command.env_remove(name);
         }
-        let output = command
+        command
             .args([
                 "--no-optional-locks",
                 "--no-lazy-fetch",
@@ -57,9 +65,12 @@ impl Git {
                 "-C",
             ])
             .arg(&self.root)
-            .args(args)
-            .output()
-            .context("running git")?;
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let output = self.command(args).output().context("running git")?;
         ensure!(
             output.status.success(),
             "git {} in {}: {}",
@@ -244,6 +255,58 @@ impl Repository {
 
     pub fn blob(&self, oid: &str) -> Result<Vec<u8>> {
         self.git.run(&["cat-file", "blob", oid])
+    }
+
+    /// Stream one exact-length response at a time, keeping at most one blob in memory.
+    pub(crate) fn read_blobs<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a Entry>,
+        mut visit: impl FnMut(&Entry, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut entries = entries.peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        let mut child = self
+            .git
+            .command(&["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("starting git cat-file --batch")?;
+        let result = (|| {
+            let mut input = child.stdin.take().unwrap();
+            let mut output = io::BufReader::new(child.stdout.take().unwrap());
+            let mut header = String::new();
+            let mut body = Vec::new();
+            for entry in entries {
+                writeln!(input, "{}", entry.oid)?;
+                header.clear();
+                output.read_line(&mut header)?;
+                let mut fields = header.split_whitespace();
+                ensure!(
+                    fields.next() == Some(&entry.oid) && fields.next() == Some("blob"),
+                    "expected blob {}, git returned {}",
+                    entry.oid,
+                    header.trim_end()
+                );
+                let size = fields.next().context("missing Git blob size")?.parse()?;
+                body.resize(size, 0);
+                output.read_exact(&mut body)?;
+                let mut end = [0];
+                output.read_exact(&mut end)?;
+                ensure!(end == [b'\n'], "invalid Git blob terminator");
+                visit(entry, &body)?;
+            }
+            Ok(())
+        })();
+        let status = child.wait()?;
+        result?;
+        ensure!(
+            status.success(),
+            "git cat-file --batch exited with {status}"
+        );
+        Ok(())
     }
 
     /// Both names of a rename count as touched. Only tree objects are needed.

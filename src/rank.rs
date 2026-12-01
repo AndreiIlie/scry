@@ -6,7 +6,13 @@ use std::{
 use anyhow::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::{git::Repository, index};
+use crate::{
+    git::{Commit, Repository, TreeDelta},
+    index,
+};
+
+mod touches;
+use touches::TouchHistory;
 
 #[derive(Debug, PartialEq)]
 pub struct RankedPath {
@@ -14,20 +20,42 @@ pub struct RankedPath {
     pub score: f64,
 }
 
-/// Rank a clean tree using the mined history database and a separate index
-/// connection. Reuse that index for successive historical queries.
-pub fn at_commit(
-    repo: &Repository,
-    history: &Connection,
-    index_db: &mut Connection,
-    revision: &str,
-    query: &str,
-) -> Result<Vec<RankedPath>> {
-    let tx = index_db.transaction()?;
-    index::refresh(&tx, repo, revision)?;
-    let result = score(&tx, history, revision, query)?;
-    tx.commit()?;
-    Ok(result)
+pub(crate) struct BenchmarkRanker<'a> {
+    repo: &'a Repository,
+    history: &'a Connection,
+    index: Connection,
+    touches: TouchHistory<'a>,
+}
+
+impl<'a> BenchmarkRanker<'a> {
+    pub fn new(
+        repo: &'a Repository,
+        history: &'a Connection,
+        commits: &'a [Commit],
+    ) -> Result<Self> {
+        Ok(Self {
+            repo,
+            history,
+            index: Connection::open_in_memory()?,
+            touches: TouchHistory::new(commits),
+        })
+    }
+
+    /// The optional delta can come from scoring the previous fix. Refresh
+    /// checks both endpoints before using it to index the requested parent.
+    pub fn at_commit(
+        &mut self,
+        revision: &str,
+        query: &str,
+        delta: Option<TreeDelta<'_>>,
+    ) -> Result<Vec<RankedPath>> {
+        let tx = self.index.transaction()?;
+        index::refresh(&tx, self.repo, revision, delta)?;
+        self.touches.select(self.history, revision)?;
+        let result = score(&tx, query, |seed| Ok(self.touches.signals(seed)))?;
+        tx.commit()?;
+        Ok(result)
+    }
 }
 
 /// Hold the same snapshot through refresh and scoring, including when a
@@ -39,10 +67,10 @@ pub fn live(
     query: &str,
 ) -> Result<Vec<RankedPath>> {
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    index::refresh(&tx, repo, head)?;
+    index::refresh(&tx, repo, head, None)?;
     let mut overlay = tx.savepoint()?;
     index::overlay(&overlay, repo, head)?;
-    let result = score(&overlay, &overlay, head, query)?;
+    let result = score(&overlay, query, |seed| live_touches(&overlay, head, seed))?;
     overlay.rollback()?;
     overlay.commit()?; // RELEASE the rolled-back savepoint.
     tx.commit()?;
@@ -50,6 +78,7 @@ pub fn live(
 }
 
 type Scores = BTreeMap<Vec<u8>, [f64; 4]>;
+type PathTouch = (Vec<u8>, i64, i64); // Path, latest timestamp, and commits shared with the seed.
 
 /// Equal values occupy the same position in a signal's sorted list.
 fn fuse<T>(
@@ -84,7 +113,13 @@ impl Query<'_> {
     // at a token boundary.
     fn mentions(&self, name: &str, basename: bool) -> bool {
         self.text.match_indices(name).any(|(start, _)| {
-            let before = self.text[..start].chars().next_back();
+            let prefix = &self.text[..start];
+            let prefix = if basename {
+                prefix
+            } else {
+                prefix.strip_suffix("./").unwrap_or(prefix)
+            };
+            let before = prefix.chars().next_back();
             let after = &self.text[start + name.len()..];
             let continues_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
             let left_ok =
@@ -117,9 +152,8 @@ impl Query<'_> {
 
 fn score(
     index_db: &Connection,
-    history: &Connection,
-    revision: &str,
     text: &str,
+    touches: impl FnOnce(Option<&[u8]>) -> Result<Vec<PathTouch>>,
 ) -> Result<Vec<RankedPath>> {
     let text = text.to_lowercase();
     let query = Query {
@@ -160,25 +194,14 @@ fn score(
         .filter(|(_, score)| *score > 0.0)
         .max_by(|(pa, a), (pb, b)| a.total_cmp(b).then_with(|| pb.cmp(pa)))
         .map(|(path, _)| path);
-    let mut touches = crate::store::ancestry_query(
-        history,
-        "SELECT t.path, max(c.committed_at), count(seed.path)
-         FROM ancestry a JOIN commits c ON c.hash = a.hash
-         JOIN commit_paths t ON t.commit_hash = a.hash
-         LEFT JOIN commit_paths seed ON seed.commit_hash = a.hash AND seed.path = ?2
-         GROUP BY t.path",
-    )?;
-    let mut rows = touches.query(params![revision, seed])?;
     let mut recency = Vec::new();
     let mut cochange = Vec::new();
-    while let Some(row) = rows.next()? {
-        let path: Vec<u8> = row.get(0)?;
+    for (path, latest, shared) in touches(seed.map(Vec::as_slice))? {
         if scores.contains_key(&path) {
-            let shared: i64 = row.get(2)?;
             if shared > 0 && seed != Some(&path) {
                 cochange.push((path.clone(), shared));
             }
-            recency.push((path, row.get::<_, i64>(1)?));
+            recency.push((path, latest));
         }
     }
     fuse(&mut scores, 2, recency, |a, b| b.cmp(a));
@@ -201,4 +224,24 @@ fn score(
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(ranked)
+}
+
+fn live_touches(
+    history: &Connection,
+    revision: &str,
+    seed: Option<&[u8]>,
+) -> Result<Vec<PathTouch>> {
+    let mut touches = crate::store::ancestry_query(
+        history,
+        "SELECT t.path, max(c.committed_at), count(seed.path)
+         FROM ancestry a JOIN commits c ON c.hash = a.hash
+         JOIN commit_paths t ON t.commit_hash = a.hash
+         LEFT JOIN commit_paths seed ON seed.commit_hash = a.hash AND seed.path = ?2
+         GROUP BY t.path",
+    )?;
+    Ok(touches
+        .query_map(params![revision, seed], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }

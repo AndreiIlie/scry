@@ -105,7 +105,7 @@ fn links_require_distinct_reachable_hashes_or_unique_complete_closing_references
         ),
         commit(B, "Fixes #42. RESOLVED APP-7, fixes APP-7. Closed #19"),
     ];
-    let cases = resolve(&mut db, &commits)?;
+    let cases = resolve(&db, &commits)?;
     assert_eq!(cases.by_fix[A], ["explicit wins", "longer ID"]);
     assert_eq!(cases.by_fix[B], ["unique reference"]);
     assert_eq!(cases.missing_link, 4);
@@ -126,7 +126,7 @@ fn closing_references_accept_colons_at_the_verb_and_after_a_complete_id() -> Res
         ],
     )?;
     let cases = resolve(
-        &mut db,
+        &db,
         &[
             commit(A, "Fixes #42: empty search"),
             commit(B, "Closes:#420. Fixes #42:part and closes #4suffix"),
@@ -150,7 +150,7 @@ fn a_revert_can_close_another_issue_in_its_own_prose() -> Result<()> {
         ],
     )?;
     let cases = resolve(
-        &mut db,
+        &db,
         &[
             commit(A, "Fixes #42 by guarding empty input"),
             commit(
@@ -182,7 +182,7 @@ fn latest_strictly_pre_fix_wording_can_be_blank_or_body_only() -> Result<()> {
             linked(issue("#3", AT_FIX, "only simultaneous text"), A),
         ],
     )?;
-    let cases = resolve(&mut db, &[commit(A, "change")])?;
+    let cases = resolve(&db, &[commit(A, "change")])?;
     assert_eq!(cases.by_fix[A], ["pre-fix description"]);
     assert_eq!(cases.missing_pre_fix_text, 2);
     Ok(())

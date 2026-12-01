@@ -1,11 +1,16 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::git::Repository;
+use crate::git::{Repository, TreeDelta};
 
 /// The caller holds a transaction across refresh and scoring. Benchmark callers
 /// supply their own index connection, separate from the live database.
-pub(super) fn refresh(db: &Connection, repo: &Repository, revision: &str) -> Result<()> {
+pub(super) fn refresh(
+    db: &Connection,
+    repo: &Repository,
+    revision: &str,
+    delta: Option<TreeDelta<'_>>,
+) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS files (
              id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE, blob TEXT
@@ -24,26 +29,34 @@ pub(super) fn refresh(db: &Connection, repo: &Repository, revision: &str) -> Res
         return Ok(());
     }
 
-    let changes = match repo.changes(previous.as_deref(), revision) {
-        Err(error) if previous.is_some() => {
-            // A rebase and garbage collection can remove the cached tree from Git.
-            let tree = repo.changes(None, revision).with_context(|| error)?;
-            db.execute_batch("DELETE FROM file_fts; DELETE FROM files;")?;
-            tree
-        }
-        changes => changes?,
+    let fetched;
+    let changes = if let Some(delta) =
+        delta.filter(|d| Some(d.base) == previous.as_deref() && d.tip == revision)
+    {
+        delta.changes
+    } else {
+        fetched = match repo.changes(previous.as_deref(), revision) {
+            Err(error) if previous.is_some() => {
+                // A rebase and garbage collection can remove the cached tree from Git.
+                let tree = repo.changes(None, revision).with_context(|| error)?;
+                db.execute_batch("DELETE FROM file_fts; DELETE FROM files;")?;
+                tree
+            }
+            changes => changes?,
+        };
+        &fetched
     };
     // Remove all source paths before inserting any rename destinations.
     for source in changes.iter().filter_map(|change| change.old.as_ref()) {
         remove(db, &source.path)?;
     }
-    for entry in changes
-        .into_iter()
-        .filter_map(|change| change.new)
-        .filter(|entry| entry.is_blob)
-    {
-        insert(db, &entry.path, Some(&entry.oid), &repo.blob(&entry.oid)?)?;
-    }
+    let blobs = changes
+        .iter()
+        .filter_map(|change| change.new.as_ref())
+        .filter(|entry| entry.is_blob);
+    repo.read_blobs(blobs, |entry, contents| {
+        insert(db, &entry.path, Some(&entry.oid), contents)
+    })?;
     db.execute(
         "INSERT OR REPLACE INTO index_state(id, revision) VALUES (1, ?)",
         [revision],
