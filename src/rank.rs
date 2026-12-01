@@ -32,14 +32,19 @@ pub(crate) struct BenchmarkRanker<'a> {
 }
 
 impl<'a> BenchmarkRanker<'a> {
-    pub fn new(repo: &'a Repository, history: &'a Connection, links: FixLinks<'a>) -> Result<Self> {
+    pub fn new(
+        repo: &'a Repository,
+        history: &'a Connection,
+        links: &'a FixLinks<'a>,
+    ) -> Result<Self> {
         let index = Connection::open_in_memory()?;
+        index::create_schema(&index)?;
         history::create_index(&index)?;
         Ok(Self {
             repo,
             history,
             index,
-            touches: TouchHistory::new(links.commits),
+            touches: TouchHistory::new(links.commits, &links.by_hash),
             changes: ChangeHistory::new(links),
         })
     }
@@ -57,10 +62,8 @@ impl<'a> BenchmarkRanker<'a> {
         index::refresh(&tx, self.repo, revision, delta, None)?;
         let changes = self.touches.select(self.history, revision)?;
         self.changes
-            .select(&tx, Some(fix_time), changes, |i| self.touches.contains(i))?;
-        let result = score(&tx, self.history, query, |seed| {
-            Ok(self.touches.signals(seed))
-        })?;
+            .select(&tx, fix_time, &changes, |i| self.touches.contains(i))?;
+        let result = score(&tx, query, HistoryScope::Benchmark(&mut self.touches))?;
         tx.commit()?;
         Ok(result)
     }
@@ -75,29 +78,21 @@ pub fn live(
     query: &str,
 ) -> Result<Vec<RankedPath>> {
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    history::refresh_live(&tx, head)?;
+    index::create_schema(&tx)?;
     let changes = repo.worktree_changes(head)?;
-    let complete = index::refresh(&tx, repo, head, None, Some(&changes))?;
-    history::create_index(&tx)?;
-    let mut overlay = tx.savepoint()?;
+    let mut files = tx.savepoint()?;
+    let complete = index::refresh(&files, repo, head, None, Some(&changes))?;
+    let mut overlay = files.savepoint()?;
     index::overlay(&overlay, changes)?;
-    let commits = crate::store::reachable(&overlay, head)?;
-    let links = FixLinks::new(&overlay, &commits)?;
-    ChangeHistory::new(links).select(
-        &overlay,
-        None,
-        (0..commits.len()).map(|i| (i, true)),
-        |_| true,
-    )?;
-    let result = score(&overlay, &overlay, query, |seed| {
-        live_touches(&overlay, head, seed)
-    })?;
+    let result = score(&overlay, query, HistoryScope::Live(head))?;
     overlay.rollback()?;
     overlay.commit()?; // RELEASE the rolled-back savepoint.
-    if complete {
-        tx.commit()?;
-    } else {
-        tx.rollback()?;
+    if !complete {
+        files.rollback()?;
     }
+    files.commit()?;
+    tx.commit()?;
     Ok(result)
 }
 
@@ -174,12 +169,12 @@ impl Query<'_> {
     }
 }
 
-fn score(
-    index_db: &Connection,
-    history_db: &Connection,
-    text: &str,
-    touches: impl FnOnce(Option<&[u8]>) -> Result<Vec<PathTouch>>,
-) -> Result<Vec<RankedPath>> {
+enum HistoryScope<'a, 'graph> {
+    Live(&'a str),
+    Benchmark(&'a mut TouchHistory<'graph>),
+}
+
+fn score(index_db: &Connection, text: &str, scope: HistoryScope) -> Result<Vec<RankedPath>> {
     let text = text.to_lowercase();
     let query = Query {
         text: &text,
@@ -208,10 +203,15 @@ fn score(
             .collect::<rusqlite::Result<_>>()?;
         // SQLite's best BM25 match has the lowest value.
         fuse(&mut scores, 0, matches, f64::total_cmp);
-        let historical = history::scores(index_db, history_db, &expression)?
-            .into_iter()
-            .filter(|(path, _)| scores.contains_key(path))
-            .collect();
+        let historical = match &scope {
+            HistoryScope::Live(_) => history::live_scores(index_db, &expression)?,
+            HistoryScope::Benchmark(touches) => {
+                history::benchmark_scores(index_db, touches, &expression)?
+            }
+        }
+        .into_iter()
+        .filter(|(path, _)| scores.contains_key(path))
+        .collect();
         fuse(&mut scores, 4, historical, |a, b| b.total_cmp(a));
     }
     let path_matches = scores
@@ -228,7 +228,12 @@ fn score(
         .map(|(path, _)| path);
     let mut recency = Vec::new();
     let mut cochange = Vec::new();
-    for (path, latest, shared) in touches(seed.map(Vec::as_slice))? {
+    let seed_path = seed.map(Vec::as_slice);
+    let touches = match scope {
+        HistoryScope::Live(head) => live_touches(index_db, head, seed_path)?,
+        HistoryScope::Benchmark(touches) => touches.signals(seed_path),
+    };
+    for (path, latest, shared) in touches {
         if scores.contains_key(&path) {
             if shared > 0 && seed != Some(&path) {
                 cochange.push((path.clone(), shared));

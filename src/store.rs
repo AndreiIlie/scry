@@ -60,6 +60,9 @@ fn reconcile_shallow_roots(db: &Connection, shallow: &HashSet<String>) -> Result
         .prepare("SELECT hash FROM shallow_roots")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
+    if &stored == shallow {
+        return Ok(());
+    }
     for root in stored.symmetric_difference(shallow) {
         db.execute(
             "WITH RECURSIVE affected(hash) AS (
@@ -80,6 +83,10 @@ fn reconcile_shallow_roots(db: &Connection, shallow: &HashSet<String>) -> Result
             db.execute("DELETE FROM shallow_roots WHERE hash = ?", [root])?;
         }
     }
+    db.execute(
+        "DELETE FROM change_index_state WHERE revision IN (SELECT hash FROM stale_ancestry)",
+        [],
+    )?;
     Ok(())
 }
 

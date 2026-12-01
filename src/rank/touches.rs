@@ -6,7 +6,8 @@ use rusqlite::Connection;
 use super::PathTouch;
 use crate::git::Commit;
 
-const COMMIT_PATHS: &str = "SELECT path FROM commit_paths WHERE commit_hash = ? ORDER BY path";
+pub(super) const COMMIT_PATHS: &str =
+    "SELECT path FROM commit_paths WHERE commit_hash = ? ORDER BY path";
 
 struct Node<'a> {
     commit: &'a Commit,
@@ -59,7 +60,7 @@ type Counts = HashMap<Vec<u8>, i64>;
 /// Touch rows enter the cache only when ranking a revision that can reach them.
 pub(super) struct TouchHistory<'a> {
     nodes: Vec<Node<'a>>,
-    by_hash: HashMap<&'a str, usize>,
+    by_hash: &'a HashMap<&'a str, usize>,
     current: Option<usize>,
     by_path: HashMap<Vec<u8>, PathHistory>,
     small_by_seed: HashMap<Vec<u8>, Counts>,
@@ -67,7 +68,7 @@ pub(super) struct TouchHistory<'a> {
 }
 
 impl<'a> TouchHistory<'a> {
-    pub fn new(commits: &'a [Commit]) -> Self {
+    pub fn new(commits: &'a [Commit], by_hash: &'a HashMap<&'a str, usize>) -> Self {
         Self {
             nodes: commits
                 .iter()
@@ -77,11 +78,7 @@ impl<'a> TouchHistory<'a> {
                     paths: None,
                 })
                 .collect(),
-            by_hash: commits
-                .iter()
-                .enumerate()
-                .map(|(i, commit)| (commit.hash.as_str(), i))
-                .collect(),
+            by_hash,
             current: None,
             by_path: HashMap::new(),
             small_by_seed: HashMap::new(),
@@ -89,12 +86,19 @@ impl<'a> TouchHistory<'a> {
         }
     }
 
+    pub fn paths(&self, index: usize) -> &[Vec<u8>] {
+        self.nodes[index]
+            .paths
+            .as_deref()
+            .expect("active commit has cached paths")
+    }
+
     pub fn contains(&self, index: usize) -> bool {
         self.nodes[index].references > 0
     }
 
     /// Return the membership changes for the historical search index as well.
-    pub fn select(&mut self, db: &Connection, revision: &str) -> Result<Vec<(usize, bool)>> {
+    pub fn select(&mut self, db: &Connection, revision: &str) -> Result<Vec<usize>> {
         let mut changes = Vec::new();
         let next = *self
             .by_hash
@@ -118,7 +122,7 @@ impl<'a> TouchHistory<'a> {
         db: &Connection,
         start: usize,
         add: bool,
-        changes: &mut Vec<(usize, bool)>,
+        changes: &mut Vec<usize>,
     ) -> Result<()> {
         let mut pending = vec![start];
         while let Some(i) = pending.pop() {
@@ -134,7 +138,7 @@ impl<'a> TouchHistory<'a> {
                     continue;
                 }
             }
-            changes.push((i, add));
+            changes.push(i);
             if node.paths.is_none() {
                 let paths = db
                     .prepare_cached(COMMIT_PATHS)?
@@ -252,7 +256,12 @@ mod tests {
             }
         }
         let graph = store::reachable(&db, "tip")?;
-        let mut history = TouchHistory::new(&graph);
+        let by_hash = graph
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.hash.as_str(), i))
+            .collect();
+        let mut history = TouchHistory::new(&graph, &by_hash);
         for (rev, seed) in [
             ("root", Some("a")),
             ("root", Some("b")),

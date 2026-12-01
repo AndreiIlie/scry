@@ -211,3 +211,39 @@ fn historical_changes_accumulate_on_working_tree_candidates() -> Result<()> {
     assert!(remaining.iter().all(|(path, _)| path != "c"));
     Ok(())
 }
+
+#[test]
+fn live_change_index_is_reused_and_tracks_worktrees_and_shallow_boundaries() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("a", b"first")?;
+    f.commit(1, "quartz")?;
+    f.write("b", b"second")?;
+    f.commit(2, "update")?;
+    let boundary = f.git(&["rev-parse", "HEAD"], 2)?;
+    f.write("b", b"third")?;
+    f.commit(3, "change")?;
+    let full = f.locate(&f.repo, "quartz")?;
+    assert_eq!(full[0].0, "a");
+
+    let db = f.db()?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_refresh BEFORE INSERT ON change_index_state
+                      BEGIN SELECT RAISE(FAIL, 'unexpected historical refresh'); END",
+    )?;
+    assert_eq!(f.locate(&f.repo, "quartz")?, full);
+    db.execute_batch("DROP TRIGGER reject_refresh")?;
+
+    f.git(&["worktree", "add", "--detach", "../linked", "HEAD~2"], 3)?;
+    assert_eq!(
+        f.locate(&f.repo.with_file_name("linked"), "quartz")?.len(),
+        1
+    );
+    assert_eq!(f.locate(&f.repo, "quartz")?, full);
+
+    let shallow = f.repo.join(".git/shallow");
+    fs::write(&shallow, format!("{boundary}\n"))?;
+    assert_eq!(f.locate(&f.repo, "quartz")?[0].0, "b");
+    fs::remove_file(shallow)?;
+    assert_eq!(f.locate(&f.repo, "quartz")?, full);
+    Ok(())
+}

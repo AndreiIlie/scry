@@ -445,3 +445,27 @@ fn past_change_lookup_uses_the_parent_corpus_and_strict_link_cutoff() -> Result<
     assert_metrics(&report, [1.0, 1.0, 1.0 / linked_rank as f64]);
     Ok(())
 }
+
+#[test]
+fn past_wording_is_cut_off_even_when_the_link_is_already_known() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("a", b"first")?;
+    f.commit(12, "initial")?;
+    f.write("b", b"second")?;
+    f.commit(12, "update")?;
+    let historical = f.head()?;
+    f.write("b", b"repaired")?;
+    f.commit(8, "quartz")?;
+
+    f.import(&[
+        snapshot("#12", 3, "other symptom", &historical),
+        snapshot("#12", 9, "quartz", &historical),
+    ])?;
+    let report = f.benchmark()?;
+    assert_counts(&report, &[("Scored cases", 1)]);
+    assert_metrics(&report, [1.0, 1.0, 0.5]);
+
+    f.import(&[snapshot("#12", 7, "quartz", &historical)])?;
+    assert_metrics(&f.benchmark()?, [1.0, 1.0, 1.0]);
+    Ok(())
+}

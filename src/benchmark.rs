@@ -142,13 +142,13 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
             .then_with(|| a.hash.cmp(&b.hash))
     });
     let links = history::FixLinks::new(&history, &commits)?;
-    let imports = links.resolve(None, |_| true)?;
+    let imports = links.resolve()?;
     let mut report = Report::default();
     report.skip("missing fix link", imports.missing_link);
     report.skip("ambiguous fix link", imports.ambiguous_link);
     report.skip("missing pre-fix text", imports.missing_pre_fix_text);
 
-    let mut ranker = rank::BenchmarkRanker::new(repo, &history, links)?;
+    let mut ranker = rank::BenchmarkRanker::new(repo, &history, &links)?;
     let mut touched_paths =
         history.prepare("SELECT count(*) FROM commit_paths WHERE commit_hash = ?")?;
     let mut previous: Option<(&str, &str, Vec<Change>)> = None;

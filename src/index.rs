@@ -3,15 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::git::{Repository, TreeDelta, WorktreeChanges};
 
-/// Returns false when a missing blob is covered by the working-tree overlay.
-/// That view can be scored, then the caller must roll back the incomplete refresh.
-pub(super) fn refresh(
-    db: &Connection,
-    repo: &Repository,
-    revision: &str,
-    delta: Option<TreeDelta<'_>>,
-    worktree: Option<&WorktreeChanges>,
-) -> Result<bool> {
+pub(super) fn create_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS files (
              id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE, blob TEXT
@@ -21,6 +13,18 @@ pub(super) fn refresh(
              id INTEGER PRIMARY KEY CHECK(id = 1), revision TEXT NOT NULL
          );",
     )?;
+    Ok(())
+}
+
+/// Returns false when a missing blob is covered by the working-tree overlay.
+/// That view can be scored, then the caller must roll back the incomplete refresh.
+pub(super) fn refresh(
+    db: &Connection,
+    repo: &Repository,
+    revision: &str,
+    delta: Option<TreeDelta<'_>>,
+    worktree: Option<&WorktreeChanges>,
+) -> Result<bool> {
     let previous: Option<String> = db
         .query_row("SELECT revision FROM index_state WHERE id = 1", [], |row| {
             row.get(0)

@@ -22,7 +22,8 @@ pub(crate) const SCHEMA: &str = "
         kind TEXT NOT NULL, id TEXT NOT NULL, text_at INTEGER NOT NULL, subsecond TEXT NOT NULL,
         title TEXT NOT NULL, body TEXT NOT NULL, fix_commit TEXT,
         PRIMARY KEY (kind, id, text_at, subsecond)
-    ) WITHOUT ROWID;";
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS change_index_state (revision TEXT PRIMARY KEY) WITHOUT ROWID;";
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -51,12 +52,14 @@ fn timestamp(value: &str) -> Result<(i64, String)> {
 pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
     let input = File::open(file).with_context(|| format!("opening {}", file.display()))?;
     let tx = db.transaction()?;
+    let mut changed = false;
     {
         let mut insert = tx.prepare(
             "INSERT INTO issue_history(kind, id, text_at, subsecond, title, body, fix_commit)
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(kind, id, text_at, subsecond) DO UPDATE SET
-               title = excluded.title, body = excluded.body, fix_commit = excluded.fix_commit",
+               title = excluded.title, body = excluded.body, fix_commit = excluded.fix_commit
+             WHERE title IS NOT excluded.title OR body IS NOT excluded.body OR fix_commit IS NOT excluded.fix_commit",
         )?;
         for (index, line) in BufReader::new(input).lines().enumerate() {
             let location = || format!("{} line {}", file.display(), index + 1);
@@ -69,7 +72,7 @@ pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
             );
             ensure!(!row.id.trim().is_empty(), "{}: empty id", location());
             let (seconds, fraction) = timestamp(&row.text_at).with_context(location)?;
-            insert
+            let written = insert
                 .execute(params![
                     row.kind,
                     row.id,
@@ -80,7 +83,11 @@ pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
                     row.fix_commit.map(|hash| hash.to_ascii_lowercase())
                 ])
                 .with_context(location)?;
+            changed |= written != 0;
         }
+    }
+    if changed {
+        tx.execute("DELETE FROM change_index_state", [])?;
     }
     tx.commit()?;
     Ok(())
@@ -118,28 +125,53 @@ fn closing_tails(message: &str) -> impl Iterator<Item = &str> {
         .flat_map(|prose| VERB.find_iter(prose).map(move |verb| &prose[verb.end()..]))
 }
 
-fn closing_id<'a>(
+fn closing_spellings<'a>(
     tail: &'a str,
-    ids: &HashMap<&str, usize>,
-    lengths: &BTreeSet<usize>,
-) -> Option<&'a str> {
-    // Prefer the longest complete ID, including any punctuation within the ID itself.
-    lengths.range(..=tail.len()).rev().find_map(|&length| {
-        let (id, rest) = tail.split_at_checked(length)?;
-        let rest = rest.trim_start_matches(['.', ')', ']', '}', '!', '?', ':']);
-        let ends_id = rest.is_empty()
-            || rest.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ';');
-        (ends_id && ids.contains_key(id)).then_some(id)
-    })
+    ids: &'a HashMap<String, Vec<usize>>,
+    lengths: &'a BTreeSet<usize>,
+) -> impl Iterator<Item = &'a Vec<usize>> {
+    lengths
+        .range(..=tail.len())
+        .rev()
+        .filter_map(move |&length| {
+            let (id, rest) = tail.split_at_checked(length)?;
+            let rest = rest.trim_start_matches(['.', ')', ']', '}', '!', '?', ':']);
+            let ends_id = rest.is_empty()
+                || rest.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ';');
+            if ends_id { ids.get(id) } else { None }
+        })
 }
+
+struct Record {
+    kind: String,
+    id: String,
+    first: i64,
+    // A closing spelling becomes ambiguous once both kinds have appeared.
+    ambiguous_after: i64,
+    explicit: HashMap<usize, i64>,
+    // Commit and the first snapshot of a longer spelling that supersedes this one.
+    closing: Vec<(usize, i64)>,
+}
+
+pub(crate) enum Resolution {
+    Missing,
+    Ambiguous,
+    Blank,
+    Linked(usize, String),
+}
+
+pub(crate) const LATEST_WORDING: &str =
+    "SELECT title, body FROM issue_history WHERE kind = ? AND id = ? AND text_at < ?
+     ORDER BY text_at DESC, subsecond DESC LIMIT 1";
 
 pub(crate) struct FixLinks<'a> {
     db: &'a Connection,
     pub commits: &'a [Commit],
     pub by_hash: HashMap<&'a str, usize>,
-    // The first snapshot that can establish each record and explicit hash.
-    records: BTreeMap<(String, String), Vec<(i64, Option<usize>)>>,
-    tails: Vec<(usize, &'a str)>,
+    records: Vec<Record>,
+    // Record indices affected by a snapshot cutoff crossing or a commit entering/leaving ancestry.
+    timeline: Vec<(i64, usize)>,
+    by_commit: HashMap<usize, Vec<usize>>,
 }
 
 impl<'a> FixLinks<'a> {
@@ -149,110 +181,165 @@ impl<'a> FixLinks<'a> {
             .enumerate()
             .map(|(i, commit)| (commit.hash.as_str(), i))
             .collect();
-        let mut records = BTreeMap::new();
+        let mut records: Vec<Record> = Vec::new();
+        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut timeline = Vec::new();
+        let mut by_commit: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut stmt = db.prepare(
-            "SELECT kind, id, min(text_at), fix_commit FROM issue_history GROUP BY kind, id, fix_commit"
+            "SELECT kind, id, text_at, fix_commit FROM issue_history ORDER BY kind, id, text_at, subsecond",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let at = row.get(2)?;
+            if records.last().is_none_or(|r| r.kind != kind || r.id != id) {
+                by_id.entry(id.clone()).or_default().push(records.len());
+                records.push(Record {
+                    kind,
+                    id,
+                    first: at,
+                    ambiguous_after: i64::MAX,
+                    explicit: HashMap::new(),
+                    closing: Vec::new(),
+                });
+            }
+            let r = records.len() - 1;
+            timeline.push((at, r));
             let hash: Option<String> = row.get(3)?;
-            let index = hash.and_then(|hash| by_hash.get(hash.as_str()).copied());
-            records
-                .entry((row.get(0)?, row.get(1)?))
-                .or_insert_with(Vec::new)
-                .push((row.get(2)?, index));
-        }
-        let mut tails = Vec::new();
-        if !records.is_empty() {
-            for (i, commit) in commits.iter().enumerate() {
-                tails.extend(closing_tails(&commit.message).map(|tail| (i, tail)));
+            if let Some(&c) = hash.as_deref().and_then(|h| by_hash.get(h)) {
+                records[r].explicit.entry(c).or_insert(at);
+                by_commit.entry(c).or_default().push(r);
             }
         }
-        Ok(Self {
+
+        for items in by_id.values() {
+            if let &[a, b] = items.as_slice() {
+                let both = records[a].first.max(records[b].first);
+                for &r in items {
+                    records[r].ambiguous_after = both;
+                    timeline.push((both, r));
+                }
+            }
+        }
+        let mut links = Self {
             db,
             commits,
             by_hash,
             records,
-            tails,
+            timeline,
+            by_commit,
+        };
+        links.index_closing_references(&by_id);
+        links.timeline.sort_unstable();
+        links.timeline.dedup();
+        for items in links.by_commit.values_mut() {
+            items.sort_unstable();
+            items.dedup();
+        }
+        Ok(links)
+    }
+
+    fn index_closing_references(&mut self, by_id: &HashMap<String, Vec<usize>>) {
+        if by_id.is_empty() {
+            return;
+        }
+        let lengths = by_id.keys().map(String::len).collect();
+        for (commit_index, commit) in self.commits.iter().enumerate() {
+            for tail in closing_tails(&commit.message) {
+                // Shorter complete IDs can win only before any longer one is known.
+                let mut until = i64::MAX;
+                for items in closing_spellings(tail, by_id, &lengths) {
+                    let mut first = until;
+                    for &index in items {
+                        let record = &mut self.records[index];
+                        first = first.min(record.first);
+                        if record.first < until {
+                            record.closing.push((commit_index, until));
+                            self.by_commit.entry(commit_index).or_default().push(index);
+                            if until != i64::MAX {
+                                self.timeline.push((until, index));
+                            }
+                        }
+                    }
+                    until = first;
+                }
+            }
+        }
+    }
+
+    pub fn changed_records(&self, old: i64, new: i64, changes: &[usize]) -> BTreeSet<usize> {
+        let start = self.timeline.partition_point(|(at, _)| *at < old.min(new));
+        let end = self.timeline.partition_point(|(at, _)| *at < old.max(new));
+        let mut changed: BTreeSet<_> = self.timeline[start..end].iter().map(|&(_, r)| r).collect();
+        for commit in changes {
+            if let Some(records) = self.by_commit.get(commit) {
+                changed.extend(records);
+            }
+        }
+        changed
+    }
+
+    pub fn resolve_record(
+        &self,
+        index: usize,
+        before: i64,
+        reachable: impl Fn(usize) -> bool,
+    ) -> Result<Resolution> {
+        let record = &self.records[index];
+        if record.first >= before {
+            return Ok(Resolution::Missing);
+        }
+        let mut fixes: HashSet<_> = record
+            .explicit
+            .iter()
+            .filter_map(|(&c, &at)| (at < before && reachable(c)).then_some(c))
+            .collect();
+        if fixes.is_empty() {
+            fixes.extend(
+                record
+                    .closing
+                    .iter()
+                    .filter_map(|&(c, until)| (before <= until && reachable(c)).then_some(c)),
+            );
+            if !fixes.is_empty() && record.ambiguous_after < before {
+                return Ok(Resolution::Ambiguous);
+            }
+        }
+        let Some(&fix) = fixes.iter().next() else {
+            return Ok(Resolution::Missing);
+        };
+        if fixes.len() > 1 {
+            return Ok(Resolution::Ambiguous);
+        }
+        let cutoff = before.min(self.commits[fix].committed_at);
+        let text = self
+            .db
+            .prepare_cached(LATEST_WORDING)?
+            .query_row(params![record.kind, record.id, cutoff], |row| {
+                let title: String = row.get(0)?;
+                let body: String = row.get(1)?;
+                Ok(format!("{title}\n{body}").trim().to_owned())
+            })
+            .optional()?;
+        Ok(match text {
+            Some(text) if !text.is_empty() => Resolution::Linked(fix, text),
+            _ => Resolution::Blank,
         })
     }
 
-    pub fn resolve(
-        &self,
-        before: Option<i64>,
-        reachable: impl Fn(usize) -> bool,
-    ) -> Result<ImportedCases> {
+    pub fn resolve(&self) -> Result<ImportedCases> {
         let mut cases = ImportedCases::default();
-        let mut items = Vec::new();
-        let mut id_counts = HashMap::new();
-        for ((kind, id), links) in &self.records {
-            let mut eligible = links
-                .iter()
-                .filter(|(at, _)| before.is_none_or(|limit| *at < limit))
-                .peekable();
-            if eligible.peek().is_none() {
-                continue;
-            }
-            *id_counts.entry(id.as_str()).or_insert(0) += 1;
-            let explicit: HashSet<_> = eligible
-                .filter_map(|(_, fix)| *fix)
-                .filter(|&i| reachable(i))
-                .collect();
-            items.push((kind, id, explicit));
-        }
-        if items.is_empty() {
-            return Ok(cases);
-        }
-        let lengths = id_counts.keys().map(|id| id.len()).collect();
-        let mut closing = HashMap::<&str, HashSet<usize>>::new();
-        for &(i, tail) in &self.tails {
-            if reachable(i)
-                && let Some(id) = closing_id(tail, &id_counts, &lengths)
-            {
-                closing.entry(id).or_default().insert(i);
-            }
-        }
-
-        let mut latest = self.db.prepare_cached(
-            "SELECT title, body FROM issue_history
-             WHERE kind = ? AND id = ? AND text_at < ?
-             ORDER BY text_at DESC, subsecond DESC LIMIT 1",
-        )?;
-        for (kind, id, explicit) in &items {
-            let candidates = if explicit.is_empty() {
-                let Some(references) = closing.get(id.as_str()) else {
-                    cases.missing_link += 1;
-                    continue;
-                };
-                if id_counts[id.as_str()] > 1 {
-                    cases.ambiguous_link += 1;
-                    continue;
-                }
-                references
-            } else {
-                explicit
-            };
-            if candidates.len() > 1 {
-                cases.ambiguous_link += 1;
-                continue;
-            }
-            let commit = &self.commits[*candidates.iter().next().unwrap()];
-            let cutoff = before.map_or(commit.committed_at, |at| at.min(commit.committed_at));
-            let wording = latest
-                .query_row(params![kind, id, cutoff], |row| {
-                    let title: String = row.get(0)?;
-                    let body: String = row.get(1)?;
-                    Ok(format!("{title}\n{body}").trim().to_owned())
-                })
-                .optional()?;
-            if let Some(query) = wording.filter(|text| !text.is_empty()) {
-                cases
+        for r in 0..self.records.len() {
+            match self.resolve_record(r, i64::MAX, |_| true)? {
+                Resolution::Missing => cases.missing_link += 1,
+                Resolution::Ambiguous => cases.ambiguous_link += 1,
+                Resolution::Blank => cases.missing_pre_fix_text += 1,
+                Resolution::Linked(c, text) => cases
                     .by_fix
-                    .entry(commit.hash.clone())
+                    .entry(self.commits[c].hash.clone())
                     .or_default()
-                    .push(query);
-            } else {
-                cases.missing_pre_fix_text += 1;
+                    .push(text),
             }
         }
         Ok(cases)
@@ -261,5 +348,5 @@ impl<'a> FixLinks<'a> {
 
 /// Read imports in the same snapshot as the pinned commit graph.
 pub fn resolve(db: &Connection, commits: &[Commit]) -> Result<ImportedCases> {
-    FixLinks::new(db, commits)?.resolve(None, |_| true)
+    FixLinks::new(db, commits)?.resolve()
 }
