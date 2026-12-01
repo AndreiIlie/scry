@@ -165,7 +165,7 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
                 report.skip("merge commit", 1);
                 continue;
             }
-            if !substantive(repo.message_without_trailers(commit)?) {
+            if !substantive(&repo.message_without_trailers(commit)?) {
                 report.skip("trivial commit message", 1);
                 continue;
             }

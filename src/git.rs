@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     fs,
     io::{self, BufRead, Read, Write},
@@ -208,7 +209,7 @@ impl Repository {
     }
 
     /// Ask Git for its terminal trailer block, including continuation lines.
-    pub fn message_without_trailers<'a>(&self, commit: &'a Commit) -> Result<&'a str> {
+    pub fn message_without_trailers<'a>(&self, commit: &'a Commit) -> Result<Cow<'a, str>> {
         let mut message = commit.message.trim();
         if message.contains('\n') {
             let trailers = self.git.run(&[
@@ -229,10 +230,7 @@ impl Repository {
                 .unwrap_or(message)
                 .trim_end();
         }
-        if review_trailers_only(message) {
-            return Ok("");
-        }
-        Ok(message)
+        Ok(without_review_fields(message))
     }
 
     pub fn tree(&self, tip: &str) -> Result<Vec<Entry>> {
@@ -517,47 +515,53 @@ impl Repository {
     }
 }
 
-// Git puts the first paragraph in the subject even when --trailer supplied the
-// entire message. Keep prose such as "order-by: handle null values" eligible.
-fn review_trailers_only(message: &str) -> bool {
-    let mut has_review = false;
-    for line in message.lines() {
-        if line.starts_with([' ', '\t']) {
-            continue; // Folded trailer value.
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            return false;
-        };
-        let value = value.trim();
-        match key.trim_end().to_ascii_lowercase().as_str() {
-            "acked-by"
-            | "approved-by"
-            | "co-authored-by"
-            | "co-developed-by"
-            | "helped-by"
-            | "mentored-by"
-            | "reported-by"
-            | "reported-and-tested-by"
-            | "reviewed-by"
-            | "reviewed-on"
-            | "signed-off-by"
-            | "suggested-by"
-            | "tested-by" => has_review = true,
-            "cc" => {
-                static MAILBOX: LazyLock<Regex> = LazyLock::new(|| {
-                    Regex::new(r"^(?:[^<>]*<[^@\s<>]+@[^@\s<>]+>|[^@\s<>]+@[^@\s<>]+)$").unwrap()
-                });
-                has_review |= MAILBOX.is_match(value);
-            }
-            "change-id" => {
-                has_review |= value
-                    .strip_prefix(['I', 'i'])
-                    .is_some_and(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-            }
-            _ => return false,
-        }
+// Git can put review fields in the subject alongside prose or closing references.
+fn without_review_fields(message: &str) -> Cow<'_, str> {
+    if !message.lines().any(|line| review_field(line) == Some(true)) {
+        return Cow::Borrowed(message);
     }
-    has_review
+    let mut in_field = false;
+    let prose: Vec<_> = message
+        .lines()
+        .filter(|line| {
+            if !line.starts_with([' ', '\t']) {
+                in_field = review_field(line).is_some();
+            }
+            !in_field // Indented continuation lines belong to the preceding field.
+        })
+        .collect();
+    Cow::Owned(prose.join("\n"))
+}
+
+// Some(false) marks a companion field whose value alone cannot identify a review.
+fn review_field(line: &str) -> Option<bool> {
+    let (key, value) = line.split_once(':')?;
+    let value = value.trim();
+    Some(match key.trim_end().to_ascii_lowercase().as_str() {
+        "acked-by"
+        | "approved-by"
+        | "co-authored-by"
+        | "co-developed-by"
+        | "helped-by"
+        | "mentored-by"
+        | "reported-by"
+        | "reported-and-tested-by"
+        | "reviewed-by"
+        | "reviewed-on"
+        | "signed-off-by"
+        | "suggested-by"
+        | "tested-by" => true,
+        "cc" => {
+            static MAILBOX: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^(?:[^<>]*<[^@\s<>]+@[^@\s<>]+>|[^@\s<>]+@[^@\s<>]+)$").unwrap()
+            });
+            MAILBOX.is_match(value)
+        }
+        "change-id" => value
+            .strip_prefix(['I', 'i'])
+            .is_some_and(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        _ => return None,
+    })
 }
 
 fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {

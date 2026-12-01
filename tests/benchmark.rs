@@ -243,6 +243,39 @@ fn review_fields_in_an_empty_subject_are_trivial() -> Result<()> {
 }
 
 #[test]
+fn closing_references_and_signoffs_leave_only_the_query_prose() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("parser", b"initial")?;
+    f.commit(1, "Initial parser")?;
+    let signoff = "Signed-off-by: Test <test@example.invalid>";
+    for (day, message) in [
+        (2, format!("{signoff}\nFixes: #42")),
+        (3, format!("Closes #43\n{signoff}")),
+        (4, format!("{signoff}\nFixes: #44 by handling empty input")),
+    ] {
+        f.write("parser", &[day])?;
+        f.commit(day, &message)?;
+    }
+    assert_counts(
+        &f.benchmark()?,
+        &[("Git-message cases", 1), ("trivial commit message", 2)],
+    );
+    f.import(&[
+        json!({"kind":"issue", "id":"#42", "text_at":"2001-01-01T00:00:00Z",
+                      "title":"Unexpected empty input"}),
+    ])?;
+    assert_counts(
+        &f.benchmark()?,
+        &[
+            ("Imported cases", 1),
+            ("Git-message cases", 1),
+            ("trivial commit message", 1),
+        ],
+    );
+    Ok(())
+}
+
+#[test]
 fn first_hit_beyond_ten_contributes_only_to_reciprocal_rank() -> Result<()> {
     let f = Fixture::new()?;
     for n in 0..12 {
