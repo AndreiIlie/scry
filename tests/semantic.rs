@@ -5,22 +5,86 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Barrier, Mutex},
+    sync::{Condvar, Mutex},
     thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use common::Fixture;
 use ndarray::{Array2, array};
 use rusqlite::Connection;
 use scry::{git::Repository, semantic::SemanticEncoder, store};
 
+struct Gate {
+    parties: usize,
+    state: Mutex<(usize, bool, bool)>, // arrived, released, aborted
+    ready: Condvar,
+}
+
+impl Gate {
+    fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            state: Mutex::new((0, false, false)),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let (arrived, released, aborted) = &mut *state;
+        if *released {
+            return Ok(());
+        }
+        ensure!(!*aborted, "lookup gate was aborted");
+        *arrived += 1;
+        if *arrived == self.parties {
+            *released = true;
+            self.ready.notify_all();
+            return Ok(());
+        }
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |(_, released, aborted)| {
+                !*released && !*aborted
+            })
+            .unwrap();
+        let (arrived, released, aborted) = &mut *state;
+        if *released {
+            return Ok(());
+        }
+        *aborted = true;
+        self.ready.notify_all();
+        bail!(
+            "lookup gate closed after {arrived} of {} arrivals",
+            self.parties
+        )
+    }
+
+    fn abort(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, released, aborted) = &mut *state;
+        if !*released {
+            *aborted = true;
+            self.ready.notify_all();
+        }
+    }
+}
+
+struct AbortOnDrop<'a>(&'a Gate);
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Default)]
 struct FakeEncoder {
     documents: Mutex<BTreeMap<String, usize>>,
     writer_probe: Option<PathBuf>,
-    first_lookups: Option<Barrier>,
+    first_lookups: Option<Gate>,
 }
 
 impl FakeEncoder {
@@ -48,7 +112,7 @@ impl SemanticEncoder for FakeEncoder {
     fn encode_query(&self, query: &str) -> Result<Array2<f32>> {
         self.probe()?;
         if let Some(ready) = &self.first_lookups {
-            ready.wait();
+            ready.wait(Duration::from_secs(5))?;
         }
         if query == "empty embedding" {
             return Ok(Array2::zeros((0, 2)));
@@ -247,17 +311,21 @@ fn linked_worktrees_can_open_a_fresh_cache_together() -> Result<()> {
     assert_eq!(mode, "delete");
     blocker.execute_batch("BEGIN IMMEDIATE; SELECT count(*) FROM sqlite_master")?;
     let enc = FakeEncoder {
-        first_lookups: Some(Barrier::new(2)),
+        first_lookups: Some(Gate::new(2)),
         ..Default::default()
     };
     let gate = enc.first_lookups.as_ref().unwrap();
     thread::scope(|scope| -> Result<()> {
         let release = scope.spawn(move || {
-            gate.wait(); // The lookup has reached query encoding, just before opening the cache.
-            thread::sleep(Duration::from_millis(100));
+            if gate.wait(Duration::from_secs(5)).is_ok() {
+                thread::sleep(Duration::from_millis(100));
+            }
             blocker.execute_batch("ROLLBACK")
         });
-        let ranked = lookup(&repos[1], &contended_root, &enc);
+        let ranked = {
+            let _abort = AbortOnDrop(gate);
+            lookup(&repos[1], &contended_root, &enc)
+        };
         release.join().unwrap()?;
         ranked.context("switching the contended cache to WAL")
     })?;
@@ -269,19 +337,25 @@ fn linked_worktrees_can_open_a_fresh_cache_together() -> Result<()> {
     );
 
     const CALLERS: usize = 8;
-    let enc = FakeEncoder {
-        first_lookups: Some(Barrier::new(CALLERS)),
-        ..Default::default()
-    };
     let cache = store::repo_data_dir(&repos[0], &root)?.join("semantic.sqlite3");
     for attempt in 1..=24 {
         assert!(!cache.exists());
+        let enc = FakeEncoder {
+            first_lookups: Some(Gate::new(CALLERS)),
+            ..Default::default()
+        };
+        let gate = enc.first_lookups.as_ref().unwrap();
         thread::scope(|scope| -> Result<()> {
             let jobs: Vec<_> = repos
                 .iter()
                 .cycle()
                 .take(CALLERS)
-                .map(|repo| scope.spawn(|| lookup(repo, &root, &enc)))
+                .map(|repo| {
+                    scope.spawn(|| {
+                        let _abort = AbortOnDrop(gate);
+                        lookup(repo, &root, &enc)
+                    })
+                })
                 .collect();
             for job in jobs {
                 job.join().unwrap()?;
