@@ -213,6 +213,7 @@ fn review_fields_in_an_empty_subject_are_trivial() -> Result<()> {
         (5, &[cc, reviewed][..]),
         (6, &[reviewed, cc]),
         (7, &[change_id]),
+        (8, &[cc]),
     ] {
         f.write("parser", &[day])?;
         let mut args = vec!["commit", "-a", "--allow-empty-message", "-m", ""];
@@ -222,12 +223,21 @@ fn review_fields_in_an_empty_subject_are_trivial() -> Result<()> {
         f.git(&args, day)?;
         scores.push(field(&f.benchmark()?, "Git-message cases").parse::<usize>()?);
     }
-    assert_eq!(scores, [0, 0, 0]);
-    f.write("parser", b"handle empty input")?;
-    f.commit(8, "parser: handle empty input\n\nReviewed-by: A Reviewer")?;
+    assert_eq!(scores, [0, 0, 0, 0]);
+    for (day, message) in [
+        (9, "parser: handle empty input\n\nReviewed-by: A Reviewer"),
+        (10, "order-by: handle null values"),
+        (
+            11,
+            "group-by: retain null groups\n\nReviewed-by: A Reviewer",
+        ),
+    ] {
+        f.write("parser", &[day])?;
+        f.commit(day, message)?;
+    }
     assert_counts(
         &f.benchmark()?,
-        &[("Git-message cases", 1), ("trivial commit message", 6)],
+        &[("Git-message cases", 3), ("trivial commit message", 7)],
     );
     Ok(())
 }

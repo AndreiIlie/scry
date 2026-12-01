@@ -229,24 +229,7 @@ impl Repository {
                 .unwrap_or(message)
                 .trim_end();
         }
-        // Git treats the first paragraph as a subject even when --trailer supplied
-        // the entire message. Require a block of fields with a recognizable
-        // review marker anywhere in it. A colon alone can introduce a subject.
-        static REVIEW_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"(?im)^(?:(?:[a-z0-9-]+-by|review(?:ed)?-[a-z0-9-]+)[ \t]*:",
-                r"|change-id[ \t]*:[ \t]*I[0-9a-f]{40}[ \t]*\r?$)"
-            ))
-            .unwrap()
-        });
-        static TRAILER_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"\A[[:alnum:]-]+[ \t]*:[^\n]*",
-                r"(?:\n(?:[[:alnum:]-]+[ \t]*:|[ \t])[^\n]*)*\z"
-            ))
-            .unwrap()
-        });
-        if REVIEW_FIELD.is_match(message) && TRAILER_BLOCK.is_match(message) {
+        if review_trailers_only(message) {
             return Ok("");
         }
         Ok(message)
@@ -532,6 +515,49 @@ impl Repository {
         }
         Ok(None)
     }
+}
+
+// Git puts the first paragraph in the subject even when --trailer supplied the
+// entire message. Keep prose such as "order-by: handle null values" eligible.
+fn review_trailers_only(message: &str) -> bool {
+    let mut has_review = false;
+    for line in message.lines() {
+        if line.starts_with([' ', '\t']) {
+            continue; // Folded trailer value.
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return false;
+        };
+        let value = value.trim();
+        match key.trim_end().to_ascii_lowercase().as_str() {
+            "acked-by"
+            | "approved-by"
+            | "co-authored-by"
+            | "co-developed-by"
+            | "helped-by"
+            | "mentored-by"
+            | "reported-by"
+            | "reported-and-tested-by"
+            | "reviewed-by"
+            | "reviewed-on"
+            | "signed-off-by"
+            | "suggested-by"
+            | "tested-by" => has_review = true,
+            "cc" => {
+                static MAILBOX: LazyLock<Regex> = LazyLock::new(|| {
+                    Regex::new(r"^(?:[^<>]*<[^@\s<>]+@[^@\s<>]+>|[^@\s<>]+@[^@\s<>]+)$").unwrap()
+                });
+                has_review |= MAILBOX.is_match(value);
+            }
+            "change-id" => {
+                has_review |= value
+                    .strip_prefix(['I', 'i'])
+                    .is_some_and(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+            _ => return false,
+        }
+    }
+    has_review
 }
 
 fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
