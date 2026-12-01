@@ -2,6 +2,14 @@
 
 Repo-trained issue localizer CLI.
 
+## Locate files
+
+Run `scry locate "empty search in src/parser.rs"` in the target checkout, or select a checkout with `scry --repo /path/to/repo locate "empty search"`. It prints up to ten results in descending score order, with ties ordered by path. Each line gives the score and repository-relative path separated by a tab. Paths containing control characters or beginning with a double quote are quoted and escaped.
+
+Scry keeps the committed index under `~/.local/share/scry` and refreshes it when HEAD changes. Each lookup reads current tracked edits and deletions and includes non-ignored untracked files. Linked worktrees share the committed cache and use their own working files.
+
+Content search uses SQLite FTS5 BM25 on UTF-8 files without NUL bytes. Path matches favor full paths, then basenames, then shared terms. Git history contributes each file's latest reachable touch and the number of commits it shares with the leading text and path match. Each signal adds `1 / (60 + rank)` to the score. Equal signal values receive the same rank.
+
 ## Import issue and pull-request history
 
 Run `scry --repo /path/to/repo import history.jsonl`, or run `scry import history.jsonl` from the target checkout. Convert your local board or pull-request export to one JSON object per line. Each line records the wording available at its RFC 3339 `text_at` timestamp.

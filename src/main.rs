@@ -1,8 +1,13 @@
 pub mod git;
 pub mod history;
+mod index;
+pub mod rank;
 pub mod store;
 
-use std::path::PathBuf;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -33,10 +38,26 @@ fn main() -> Result<()> {
     let mut db = store::open(&repo)?;
     match cli.command {
         Command::Import { file } => history::import(&mut db, &file),
-        Command::Locate { .. } | Command::Benchmark => {
+        Command::Locate { query } => {
             let head = repo.head()?;
             store::mine(&mut db, &repo, &head)?;
-            bail!("ranking is not implemented yet")
+            let paths = rank::live(&repo, &mut db, &head, &query)?;
+            let mut out = io::stdout().lock();
+            for entry in paths.iter().take(10) {
+                write!(out, "{}\t", entry.score)?;
+                if entry.path.iter().any(u8::is_ascii_control) || entry.path.starts_with(b"\"") {
+                    write!(out, "\"{}\"", entry.path.escape_ascii())?;
+                } else {
+                    out.write_all(&entry.path)?;
+                }
+                writeln!(out)?;
+            }
+            Ok(())
+        }
+        Command::Benchmark => {
+            let head = repo.head()?;
+            store::mine(&mut db, &repo, &head)?;
+            bail!("benchmark is not implemented yet")
         }
     }
 }

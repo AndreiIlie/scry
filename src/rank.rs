@@ -1,0 +1,207 @@
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use anyhow::Result;
+use rusqlite::{Connection, TransactionBehavior, params};
+
+use crate::{git::Repository, index};
+
+#[derive(Debug, PartialEq)]
+pub struct RankedPath {
+    pub path: Vec<u8>,
+    pub score: f64,
+}
+
+/// Rank a clean tree using the mined history database and a separate index
+/// connection. Reuse that index for successive historical queries.
+pub fn at_commit(
+    repo: &Repository,
+    history: &Connection,
+    index_db: &mut Connection,
+    revision: &str,
+    query: &str,
+) -> Result<Vec<RankedPath>> {
+    let tx = index_db.transaction()?;
+    index::refresh(&tx, repo, revision)?;
+    let result = score(&tx, history, revision, query)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Hold the same snapshot through refresh and scoring, including when a
+/// different worktree shares this database. Only the committed refresh persists.
+pub fn live(
+    repo: &Repository,
+    db: &mut Connection,
+    head: &str,
+    query: &str,
+) -> Result<Vec<RankedPath>> {
+    let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    index::refresh(&tx, repo, head)?;
+    let mut overlay = tx.savepoint()?;
+    index::overlay(&overlay, repo, head)?;
+    let result = score(&overlay, &overlay, head, query)?;
+    overlay.rollback()?;
+    overlay.commit()?; // RELEASE the rolled-back savepoint.
+    tx.commit()?;
+    Ok(result)
+}
+
+type Scores = BTreeMap<Vec<u8>, [f64; 4]>;
+
+/// Equal values occupy the same position in a signal's sorted list.
+fn fuse<T>(
+    scores: &mut Scores,
+    slot: usize,
+    mut signal: Vec<(Vec<u8>, T)>,
+    order: impl Fn(&T, &T) -> Ordering,
+) {
+    signal.sort_unstable_by(|(_, a), (_, b)| order(a, b));
+    let mut rank = 1;
+    for (i, (path, value)) in signal.iter().enumerate() {
+        if i > 0 && !order(value, &signal[i - 1].1).is_eq() {
+            rank = i + 1;
+        }
+        scores.get_mut(path).expect("signal path in corpus")[slot] = 1.0 / (60.0 + rank as f64);
+    }
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+}
+
+struct Query<'a> {
+    text: &'a str,
+    terms: BTreeSet<&'a str>,
+}
+
+impl Query<'_> {
+    // Match a named path in prose, including paths with spaces. A basename
+    // can follow a directory separator, while an exact repository path starts
+    // at a token boundary.
+    fn mentions(&self, name: &str, basename: bool) -> bool {
+        self.text.match_indices(name).any(|(start, _)| {
+            let before = self.text[..start].chars().next_back();
+            let after = &self.text[start + name.len()..];
+            let continues_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+            let left_ok =
+                before.is_none_or(|c| !continues_name(c) && c != '.' && (basename || c != '/'));
+            let mut end = after.chars();
+            let right_ok = end.next().is_none_or(|c| {
+                !continues_name(c)
+                    && c != '/'
+                    && !(c == '.' && end.next().is_some_and(continues_name))
+            });
+            left_ok && right_ok
+        })
+    }
+
+    fn path_match(&self, path: &[u8]) -> Option<(u8, usize)> {
+        let path = String::from_utf8_lossy(path).to_lowercase();
+        if self.mentions(&path, false) {
+            return Some((3, 0));
+        }
+        if self.mentions(path.rsplit('/').next().unwrap(), true) {
+            return Some((2, 0));
+        }
+        let shared = words(&path)
+            .filter(|word| self.terms.contains(word))
+            .collect::<BTreeSet<_>>()
+            .len();
+        (shared > 0).then_some((1, shared))
+    }
+}
+
+fn score(
+    index_db: &Connection,
+    history: &Connection,
+    revision: &str,
+    text: &str,
+) -> Result<Vec<RankedPath>> {
+    let text = text.to_lowercase();
+    let query = Query {
+        text: &text,
+        terms: words(&text).collect(),
+    };
+    let mut scores: Scores = index_db
+        .prepare("SELECT path FROM files")?
+        .query_map([], |row| Ok((row.get(0)?, [0.0; 4])))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    if !query.terms.is_empty() {
+        let expression = query
+            .terms
+            .iter()
+            .map(|term| format!("\"{term}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let matches = index_db
+            .prepare(
+                "SELECT f.path, bm25(file_fts) FROM file_fts JOIN files f ON f.id = file_fts.rowid
+             WHERE file_fts MATCH ?",
+            )?
+            .query_map([expression], |row| Ok((row.get(0)?, row.get::<_, f64>(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // SQLite's best BM25 match has the lowest value.
+        fuse(&mut scores, 0, matches, f64::total_cmp);
+    }
+    let path_matches = scores
+        .keys()
+        .filter_map(|path| query.path_match(path).map(|value| (path.clone(), value)))
+        .collect();
+    fuse(&mut scores, 1, path_matches, |a, b| b.cmp(a));
+
+    let seed = scores
+        .iter()
+        .map(|(path, votes)| (path, votes[0] + votes[1]))
+        .filter(|(_, score)| *score > 0.0)
+        .max_by(|(pa, a), (pb, b)| a.total_cmp(b).then_with(|| pb.cmp(pa)))
+        .map(|(path, _)| path);
+    let mut touches = history.prepare(
+        "WITH RECURSIVE ancestry(hash) AS (
+             SELECT ?1 UNION SELECT p.parent_hash FROM commit_parents p
+             JOIN ancestry a ON a.hash = p.commit_hash
+         )
+         SELECT t.path, max(c.committed_at), count(seed.path)
+         FROM ancestry a JOIN commits c ON c.hash = a.hash
+         JOIN commit_paths t ON t.commit_hash = a.hash
+         LEFT JOIN commit_paths seed ON seed.commit_hash = a.hash AND seed.path = ?2
+         GROUP BY t.path",
+    )?;
+    let mut rows = touches.query(params![revision, seed])?;
+    let mut recency = Vec::new();
+    let mut cochange = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path: Vec<u8> = row.get(0)?;
+        if scores.contains_key(&path) {
+            let shared: i64 = row.get(2)?;
+            if shared > 0 && seed != Some(&path) {
+                cochange.push((path.clone(), shared));
+            }
+            recency.push((path, row.get::<_, i64>(1)?));
+        }
+    }
+    fuse(&mut scores, 2, recency, |a, b| b.cmp(a));
+    fuse(&mut scores, 3, cochange, |a, b| b.cmp(a));
+
+    let mut ranked: Vec<_> = scores
+        .into_iter()
+        .map(|(path, mut votes)| {
+            // Sum identical contributions in the same order, whatever their signal.
+            votes.sort_unstable_by(f64::total_cmp);
+            RankedPath {
+                path,
+                score: votes.iter().sum(),
+            }
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(ranked)
+}
