@@ -214,6 +214,13 @@ impl Repository {
     /// Ask Git for its terminal trailer block, including continuation lines.
     pub fn message_without_trailers<'a>(&self, commit: &'a Commit) -> Result<&'a str> {
         let message = commit.message.trim_end();
+        // With an empty subject, Git presents the sign-off itself as the subject.
+        if message.trim_start().lines().all(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("Signed-off-by"))
+        }) {
+            return Ok("");
+        }
         if !message.contains('\n') {
             return Ok(message);
         }
@@ -343,6 +350,40 @@ impl Repository {
                 })
                 .collect());
         };
+        self.compare_trees(base, tip, true)
+    }
+
+    /// The mined path count includes both sides of each rename. When that count
+    /// leaves the limit in doubt, count possible pairs before comparing blobs.
+    pub(crate) fn limited_changes(
+        &self,
+        base: &str,
+        tip: &str,
+        touched_paths: usize,
+        limit: usize,
+    ) -> Result<Option<Vec<Change>>> {
+        if touched_paths.div_ceil(2) > limit {
+            return Ok(None);
+        }
+        if touched_paths > limit {
+            let unpaired = self.compare_trees(base, tip, false)?;
+            let added = unpaired
+                .iter()
+                .filter(|change| change.old.is_none())
+                .count();
+            let deleted = unpaired
+                .iter()
+                .filter(|change| change.new.is_none())
+                .count();
+            if unpaired.len() - added.min(deleted) > limit {
+                return Ok(None);
+            }
+        }
+        let changes = self.compare_trees(base, tip, true)?;
+        Ok((changes.len() <= limit).then_some(changes))
+    }
+
+    fn compare_trees(&self, base: &str, tip: &str, renames: bool) -> Result<Vec<Change>> {
         let out = self.git.run(&[
             "diff-tree",
             "-r",
@@ -352,7 +393,11 @@ impl Repository {
             "--no-ext-diff",
             "--no-textconv",
             "--ignore-submodules=none",
-            "--find-renames",
+            if renames {
+                "--find-renames"
+            } else {
+                "--no-renames"
+            },
             "-l0",
             "-z",
             base,

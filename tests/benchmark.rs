@@ -227,10 +227,13 @@ fn git_filters_count_renames_once_and_apply_only_to_fallback_cases() -> Result<(
     f.commit(4, "fix\n\nSigned-off-by: Example <example@example.invalid>")?;
     let trivial = f.head()?;
     f.git(&["switch", "main"], 4)?;
-    for message in ["Fixes #42", "Closes owner/repo#42", "Resolves KEY-42"] {
+    for message in ["Closes:#42", "Closes owner/repo#42", "Resolves KEY-42"] {
         f.write("f1", message.as_bytes())?;
         f.commit(5, message)?;
     }
+    f.write("f1", b"signed change")?;
+    f.git(&["add", "f1"], 5)?;
+    f.git(&["commit", "-s", "--allow-empty-message", "-m", ""], 5)?;
     f.git(&["merge", "side", "-m", "Merge parser work"], 6)?;
     let merge = f.head()?;
     f.write("fresh", b"entirely new")?;
@@ -244,7 +247,7 @@ fn git_filters_count_renames_once_and_apply_only_to_fallback_cases() -> Result<(
             ("Imported cases", 0),
             ("more than 30 changed files", 1),
             ("merge commit", 1),
-            ("trivial commit message", 4),
+            ("trivial commit message", 5),
             ("no eligible parent paths", 1),
             ("Added paths", 1),
         ],
@@ -253,14 +256,15 @@ fn git_filters_count_renames_once_and_apply_only_to_fallback_cases() -> Result<(
         snapshot("#1", 1, "parser", &wide),
         snapshot("#2", 1, "parser", &merge),
         snapshot("#3", 1, "parser", &trivial),
+        json!({"kind":"issue", "id":"#42", "text_at":"2001-01-01T00:00:00Z", "title":"parser"}),
     ])?;
     let imported = f.benchmark()?;
     assert_counts(
         &imported,
         &[
-            ("Imported cases", 3),
+            ("Imported cases", 4),
             ("Git-message cases", 1),
-            ("Scored cases", 4),
+            ("Scored cases", 5),
             ("trivial commit message", 3),
             ("Skipped cases", 5),
         ],

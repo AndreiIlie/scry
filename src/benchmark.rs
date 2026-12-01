@@ -9,7 +9,7 @@ use regex::Regex;
 use rusqlite::Connection;
 
 use crate::{
-    git::{Change, Repository},
+    git::{Change, Repository, TreeDelta},
     history,
     rank::{self, RankedPath},
     store,
@@ -20,9 +20,9 @@ const MAX_GIT_FILES: usize = 30;
 fn substantive(prose: &str) -> bool {
     static REFERENCES: LazyLock<Regex> = LazyLock::new(|| {
         let id = r"(?:(?:[\w.-]+/[\w.-]+)?#\d+\b|\b[A-Z][A-Z0-9_]*-\d+\b)";
-        let verb = r"(?i:\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?))";
+        let prefix = history::CLOSING_PREFIX;
         Regex::new(&format!(
-            r"(?:{verb}\s*:?\s*)?{id}(?:\s*(?:,\s*(?i:and\b)?|(?i:\band\b)|&)\s*{id})*"
+            r"(?:{prefix})?{id}(?:\s*(?:,\s*(?i:and\b)?|(?i:\band\b)|&)\s*{id})*"
         ))
         .unwrap()
     });
@@ -148,6 +148,9 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
     report.skip("missing pre-fix text", imports.missing_pre_fix_text);
 
     let mut ranker = rank::BenchmarkRanker::new(repo, &history, &commits)?;
+    let mut touched_paths =
+        history.prepare("SELECT count(*) FROM commit_paths WHERE commit_hash = ?")?;
+    let mut previous: Option<(&str, &str, Vec<Change>)> = None;
     for commit in &commits {
         let imported = imports.by_fix.get(&commit.hash);
         let Some(parent) = commit.parents.first() else {
@@ -166,22 +169,29 @@ pub(crate) fn evaluate(repo: &Repository, db: &mut Connection, head: &str) -> Re
                 report.skip("trivial commit message", 1);
                 continue;
             }
-            let delta = repo.changes(Some(parent), &commit.hash)?;
-            if delta.len() > MAX_GIT_FILES {
+            let touched: i64 = touched_paths.query_row([&commit.hash], |row| row.get(0))?;
+            let Some(delta) =
+                repo.limited_changes(parent, &commit.hash, touched.try_into()?, MAX_GIT_FILES)?
+            else {
                 report.skip("more than 30 changed files", 1);
                 continue;
-            }
+            };
             changes = Some(delta);
             std::slice::from_ref(&commit.message)
         };
         for query in queries {
-            let ranked = ranker.at_commit(parent, query, None)?;
+            let prior_delta =
+                previous
+                    .as_ref()
+                    .map(|(base, tip, changes)| TreeDelta { base, tip, changes });
+            let ranked = ranker.at_commit(parent, query, prior_delta)?;
             let delta = match &changes {
                 Some(delta) => delta,
                 None => changes.insert(repo.changes(Some(parent), &commit.hash)?),
             };
             report.score(&ranked, delta, imported.is_some());
         }
+        previous = changes.map(|delta| (parent.as_str(), commit.hash.as_str(), delta));
     }
     Ok(report)
 }
