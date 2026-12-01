@@ -230,7 +230,7 @@ impl Repository {
                 .unwrap_or(message)
                 .trim_end();
         }
-        Ok(without_review_fields(message))
+        Ok(without_subject_review_fields(message))
     }
 
     pub fn tree(&self, tip: &str) -> Result<Vec<Entry>> {
@@ -516,13 +516,19 @@ impl Repository {
 }
 
 // Git can put review fields in the subject alongside prose or closing references.
-fn without_review_fields(message: &str) -> Cow<'_, str> {
-    if !message.lines().any(|line| review_field(line) == Some(true)) {
+fn without_subject_review_fields(message: &str) -> Cow<'_, str> {
+    let subject_end = message
+        .split_inclusive('\n')
+        .take_while(|line| !line.trim_ascii().is_empty())
+        .map(str::len)
+        .sum();
+    let (subject, body) = message.split_at(subject_end);
+    if !subject.lines().any(|line| review_field(line) == Some(true)) {
         return Cow::Borrowed(message);
     }
     let mut in_field = false;
-    let prose: Vec<_> = message
-        .lines()
+    let mut prose: String = subject
+        .split_inclusive('\n')
         .filter(|line| {
             if !line.starts_with([' ', '\t']) {
                 in_field = review_field(line).is_some();
@@ -530,7 +536,8 @@ fn without_review_fields(message: &str) -> Cow<'_, str> {
             !in_field // Indented continuation lines belong to the preceding field.
         })
         .collect();
-    Cow::Owned(prose.join("\n"))
+    prose.push_str(body);
+    Cow::Owned(prose)
 }
 
 // Some(false) marks a companion field whose value alone cannot identify a review.

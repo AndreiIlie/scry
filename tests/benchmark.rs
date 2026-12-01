@@ -276,6 +276,32 @@ fn closing_references_and_signoffs_leave_only_the_query_prose() -> Result<()> {
 }
 
 #[test]
+fn a_review_field_in_the_body_contributes_query_prose() -> Result<()> {
+    let f = Fixture::new()?;
+    let review = "Reviewed-by: preserve accents when rendering reviewer names";
+    f.write("names", b"initial")?;
+    f.commit(1, "Initial names")?;
+    f.write("names", b"accented names")?;
+    f.commit(2, &format!("fix\n\n{review}\n\nFixes #42"))?;
+    assert_counts(
+        &f.benchmark()?,
+        &[("Git-message cases", 1), ("Skipped cases", 1)],
+    );
+
+    f.write("names", b"more names")?;
+    f.commit(3, &format!("fix\n\nFixes #43\n\n{review}"))?;
+    assert_counts(
+        &f.benchmark()?,
+        &[
+            ("Git-message cases", 1),
+            ("trivial commit message", 1),
+            ("no first parent", 1),
+        ],
+    );
+    Ok(())
+}
+
+#[test]
 fn first_hit_beyond_ten_contributes_only_to_reciprocal_rank() -> Result<()> {
     let f = Fixture::new()?;
     for n in 0..12 {
