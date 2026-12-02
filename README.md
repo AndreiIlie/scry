@@ -52,3 +52,24 @@ After ranking, Scry compares the results with the changed file paths from the fi
 - **Mean reciprocal rank (MRR)** averages the reciprocal of the first relevant path's position in the full ranking. A query with no hit contributes zero.
 - **Trained metrics** rank each query with a model fitted only on earlier queries. Those queries' fixes are reachable from the evaluated fix's first parent, were committed before it, and, for imported records, were linked by snapshots strictly before its committer time. Below 10 such queries, the equal-weight ranking stands in. `Trained cases` counts the queries ranked by a fitted model. `Trained Recall@5`, `Trained Recall@10`, and `Trained MRR` average over all scored queries, so both sets compare the same queries. The benchmark never reads or writes the saved model.
 - **Counts** show scored queries by source and skipped cases by reason. An imported record with missing pre-fix text can count as a skip while its fix supplies a Git-message case. With zero scored queries, all three metrics are unavailable.
+
+## Public benchmark results
+
+Across 186 held-out queries, Scry placed a relevant file in the top five more often than colgrep on each of the six repositories. Each score pair below shows **colgrep 1.8.5 / Scry at `3738b12`**.
+
+| Repository | Pinned commit | Test queries | Hit@5 (%) | Recall@5 (%) | Recall@10 (%) | MRR@10 |
+|---|---|---|---:|---:|---:|---:|
+| snag | `b5407b2` | 10 commits | 90.0 / 100.0 | 59.2 / 87.5 | 69.2 / 90.0 | 0.750 / 0.883 |
+| mork | `4c134ef` | 40 commits | 57.5 / 85.0 | 25.2 / 45.8 | 37.6 / 56.8 | 0.378 / 0.664 |
+| ripgrep | `3e85c6c` | 34 issues, 5 PRs | 59.0 / 66.7 | 48.8 / 55.7 | 56.2 / 69.7 | 0.386 / 0.454 |
+| caddy | `679806f` | 40 issues | 65.0 / 80.0 | 39.4 / 56.7 | 47.9 / 68.1 | 0.327 / 0.599 |
+| zod | `d40c329` | 22 issues | 54.5 / 90.9 | 18.5 / 52.8 | 29.0 / 65.6 | 0.492 / 0.774 |
+| flask | `49943b5` | 32 issues, 3 PRs | 88.6 / 100.0 | 63.6 / 84.8 | 74.8 / 92.9 | 0.585 / 0.826 |
+
+**Method.** Each repository contributed its newest 20% of eligible cases, with a minimum of 10 commit queries or 15 issue/PR queries when available, and a maximum of 40. Scry trained one ranker per repository on history that excluded every test fix. For ripgrep the training cutoff was `3a570990c4cf`.
+
+Both tools searched each fix's first-parent checkout (`fix~1`) with the same commit subject or issue/PR title and body, limited to 1,500 characters. Issue and PR records predate their fixes, but their text was collected later and may include edits. Scry returned ranked paths with `locate`. For colgrep, the first occurrence of each path in its top 50 results determined the file ranking.
+
+Relevant files were paths changed by the fix that existed in its parent, using the old path for renames and deletions. Hit@5 counts queries with at least one relevant file in the top five. Recall@5 and Recall@10 measure the fraction of relevant files retrieved per query. MRR@10 uses the reciprocal rank of the first relevant file, scoring zero when all top ten miss. Each row averages over that repository's queries.
+
+**Ablation across revisions.** Giving each repository equal weight, mean MRR@10 was 0.384 with BM25, path and Git signals (`bf5b74f`), 0.408 after adding historical issue and commit lookup (`57e1f64`), 0.500 with semantic retrieval (`a3b944b`), and 0.700 with the trained per-repository ranker (`3738b12`). All four revisions used the same test queries.

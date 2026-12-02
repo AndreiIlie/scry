@@ -139,7 +139,10 @@ fn resolve_model() -> Result<ModelFiles> {
         return Ok(files);
     }
 
-    let api = ApiBuilder::from_env().with_progress(false).build()?;
+    let api = ApiBuilder::from_env()
+        .with_token(None)
+        .with_progress(false)
+        .build()?;
     let info = api.repo(repo).info()?;
     let weights = WEIGHTS
         .into_iter()
