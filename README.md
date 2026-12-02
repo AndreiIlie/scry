@@ -6,6 +6,12 @@ Repo-trained issue localizer CLI.
 
 Run `scry locate "empty search in src/parser.rs"` in the target checkout, or select a checkout with `scry --repo /path/to/repo locate "empty search"`. It prints up to ten results in descending score order, with ties ordered by path. Each line gives the score and repository-relative path separated by a tab. Paths containing control characters or beginning with a double quote are quoted and escaped.
 
+Add `--json` to print the same results as one JSON array of objects with `path`, `score`, and `span`. A path that is not valid UTF-8 is decoded lossily in `path`, and its raw bytes appear as a byte array in `path_bytes`. `span` locates the chunk that gave the file its semantic score in the contents scored for that lookup: `location` (`path:start-end`), one-based inclusive `start_line` and `end_line`, and the enclosing declaration's qualified `scope` and `signature`. Both are `null` for plain-text chunks and for code outside any declaration. `span` is `null` when no chunk scored, such as for a binary file.
+
+```json
+[{"path":"src/cache.rs","score":0.0645,"span":{"location":"src/cache.rs:24-31","start_line":24,"end_line":31,"scope":"Cache::refresh","signature":"pub fn refresh(&mut self) -> Result<()>"}}]
+```
+
 Scry keeps the committed index under `~/.local/share/scry` and refreshes it when HEAD changes. Each lookup reads current tracked edits and deletions and includes non-ignored untracked files. Linked worktrees share the committed cache and use their own working files.
 
 Content search uses SQLite FTS5 BM25 on UTF-8 files without NUL bytes. Path matches favor full paths, then basenames, then shared terms. Git history contributes each file's latest reachable touch and the number of commits it shares with the leading text and path match. Scry also searches one BM25 document per reachable commit, combining its message with the latest pre-fix wording of each linked issue or pull request. Each matching commit contributes its BM25 strength once to every current candidate path it touched. The sum ranks files for this fifth signal, so several weaker matches can outweigh a stronger one. Each signal adds `1 / (60 + rank)` to the score. Equal signal values receive the same rank. Once `scry train` has saved a compatible model, `locate` prints that model's score instead.
@@ -14,7 +20,41 @@ The sixth signal uses tree-sitter to split source into chunks with file and scop
 
 The `locate`, `benchmark`, `train`, and `export-adapter` commands require the Linux ONNX Runtime 1.23.x CPU library. Set `ORT_DYLIB_PATH` to the full path of `libonnxruntime.so` if automatic discovery misses it. Scry first checks the Hugging Face cache (`$HF_HOME/hub`, by default `~/.cache/huggingface/hub`). On a cache miss it downloads `tokenizer.json`, `onnx_config.json`, and the INT8 or FP32 weights from one model revision. If the runtime or model cannot load, the command exits with setup instructions. History import runs independently of the model.
 
+## Slice source
+
+Run `scry slice PATH` with exactly one selection to print part of one file as it is on disk. `PATH` is relative to the repository root. Slicing loads no model.
+
+- `--lines START-END` copies one-based, inclusive lines with their original line endings. It works on any UTF-8 file without NUL bytes.
+- `--symbol SCOPE` copies the complete definition whose qualified scope matches exactly. Nested names are joined with `::` in every language, as in `Cache::refresh`. When several definitions share the scope, the command fails and lists their line ranges.
+- `--skeleton` lists every recognized declaration, nested ones included, in source order. Each line gives the line range, qualified scope, and signature separated by tabs.
+
+`--symbol` and `--skeleton` require a file that Scry parses with tree-sitter. Line numbers from `locate --json` describe the contents scored for that lookup, so they can shift once the file changes.
+
+## Use with coding agents
+
+`skills/scry/SKILL.md` teaches Claude Code, Codex, and agy to run `scry locate --json` before opening files and then slice the spans it reports. Put the `scry` binary on `PATH` first, for example with `cargo install --path .` from this checkout, and set up ONNX Runtime as described above.
+
+Install the skill in one repository from its root, where Codex and agy read `.agents/skills` and Claude Code reads `.claude/skills`:
+
+```sh
+mkdir -p .agents/skills .claude/skills
+cp -r /path/to/scry/skills/scry .agents/skills/
+ln -s ../../.agents/skills/scry .claude/skills/scry
+```
+
+Or install it for every repository:
+
+```sh
+mkdir -p ~/.agents/skills ~/.claude/skills
+cp -r /path/to/scry/skills/scry ~/.agents/skills/
+ln -s ~/.agents/skills/scry ~/.claude/skills/scry
+```
+
+Invoke it with `/scry` in Claude Code and agy, or `$scry` in Codex. Each agent can also load it on its own when a task matches its description.
+
 ## Train a query adapter
+
+The 48x48 query adapter is experimental and opt-in. `locate` uses it only after you place an `adapter.json` at the `Adapter path` described below, and deleting that file restores the identity transform. On the public benchmark it lowered mean MRR@10 from 0.700 to 0.583 (see [Query adapter](#query-adapter-experimental)).
 
 Export a strictly `fix~1` training dataset with `scry export-adapter ./adapter-data`, or `scry --repo /path/to/repo export-adapter ./adapter-data`. It writes `manifest.json` and a deduplicated binary `vectors.bin` containing chronological query vectors (`f32`), positive parent-file chunk vectors (`f16`), and up to 16 semantic hard-negative files per case (`--negatives K`). Use `--max-cases N` (default 200) to bound exported cases and `--until REV` to restrict commits and imported snapshot links to an earlier revision for holdout evaluation. Working-tree edits are ignored.
 
@@ -46,7 +86,7 @@ The benchmark uses the latest snapshot strictly before the fix's committer time,
 
 ## Benchmark historical queries
 
-Run `scry benchmark` in the checkout, or `scry --repo /path/to/repo benchmark`. It visits commits reachable from HEAD in committer-time order. Each query ranks the tracked files in the fix's first-parent tree using that tree's BM25 corpus and Git ancestry. The historical lookup searches commits reachable from that parent. Only snapshots recorded strictly before the evaluated fix can establish a link or supply wording, and the wording must also predate its linked commit. Both BM25 corpora contain only documents eligible for that query. The benchmark uses its own in-memory index. It reuses frozen vectors only for paths and blobs in the fix's first-parent tree (`fix~1`), excluding working-tree edits.
+Run `scry benchmark` in the checkout, or `scry --repo /path/to/repo benchmark`. It visits commits reachable from HEAD in committer-time order. Each query ranks the tracked files in the fix's first-parent tree using that tree's BM25 corpus and Git ancestry. The historical lookup searches commits reachable from that parent. Only snapshots recorded strictly before the evaluated fix can establish a link or supply wording, and the wording must also predate its linked commit. Both BM25 corpora contain only documents eligible for that query. The benchmark uses its own in-memory index. It reuses frozen vectors only for paths and blobs in the fix's first-parent tree (`fix~1`), excluding working-tree edits. By default it ignores the repo-local `adapter.json` that `locate` uses, and it evaluates an adapter only from `--adapter PATH`.
 
 Each linked issue or pull request with usable pre-fix wording supplies one query. Otherwise the commit's full message supplies one query if the commit has one parent, changes at most 30 files (a rename counts once), and contains descriptive prose. These filters apply only to Git-message cases. Imported reports can cover merges, larger changes, and fixes with an empty message.
 
@@ -80,3 +120,18 @@ Both tools searched each fix's first-parent checkout (`fix~1`) with the same com
 Relevant files were paths changed by the fix that existed in its parent, using the old path for renames and deletions. Hit@5 counts queries with at least one relevant file in the top five. Recall@5 and Recall@10 measure the fraction of relevant files retrieved per query. MRR@10 uses the reciprocal rank of the first relevant file, scoring zero when all top ten miss. Each row averages over that repository's queries.
 
 **Ablation across revisions.** Giving each repository equal weight, mean MRR@10 was 0.384 with BM25, path and Git signals (`bf5b74f`), 0.408 after adding historical issue and commit lookup (`57e1f64`), 0.500 with semantic retrieval (`a3b944b`), and 0.700 with the trained per-repository ranker (`3738b12`). All four revisions used the same test queries.
+
+### Query adapter (experimental)
+
+Adding the query adapter to the trained ranker lowered nearly every score. Each pair below shows **Scry at `3738b12` / Scry with the adapter at `56e23a8`** on the same 186 test queries.
+
+| Repository | Recall@5 (%) | MRR@10 |
+|---|---:|---:|
+| snag | 87.5 / 71.7 | 0.883 / 0.867 |
+| mork | 45.8 / 46.4 | 0.664 / 0.580 |
+| ripgrep | 55.7 / 49.8 | 0.454 / 0.417 |
+| caddy | 56.7 / 34.2 | 0.599 / 0.303 |
+| zod | 52.8 / 41.2 | 0.774 / 0.647 |
+| flask | 84.8 / 73.1 | 0.826 / 0.683 |
+
+Giving each repository equal weight, mean MRR@10 fell from 0.700 to 0.583. MRR@10 fell on all six repositories, and Recall@5 fell on five; only mork's rose, by 0.6 percentage points. At `56e23a8`, each repository trained its ranker and adapter on at most 200 cases from history that excluded every test fix. These MRR@10 values come from the method above and are not comparable with the full-ranking MRR printed by `scry benchmark`.
