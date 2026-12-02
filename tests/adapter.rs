@@ -392,6 +392,12 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
         Vec::new(),
     )?;
     assert_eq!(fs::read(&unrelated)?, b"keep-me");
+    let first_manifest: Value =
+        serde_json::from_slice(&fs::read(shared_dir.join("manifest.json"))?)?;
+    let first_vectors = fs::read(shared_dir.join("vectors.bin"))?;
+    assert_eq!(first_manifest, manifest);
+    assert_eq!(first_vectors, vectors);
+
     scry::run_export_adapter(
         &repo,
         &f.data_root(),
@@ -406,6 +412,11 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
     let final_manifest: Value =
         serde_json::from_slice(&fs::read(shared_dir.join("manifest.json"))?)?;
     let final_vectors = fs::read(shared_dir.join("vectors.bin"))?;
+    let cutoff_vectors = fs::read(cutoff_dir.join("vectors.bin"))?;
+    assert_ne!(first_manifest, final_manifest);
+    assert_ne!(first_vectors, final_vectors);
+    assert_eq!(final_manifest, cutoff_manifest);
+    assert_eq!(final_vectors, cutoff_vectors);
     assert_eq!(final_manifest["vectors_file"], "vectors.bin");
     assert_eq!(
         final_manifest["vectors_sha256"],
