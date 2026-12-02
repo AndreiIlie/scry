@@ -134,9 +134,26 @@ impl SemanticCache {
         entries: impl Iterator<Item = &'a Entry>,
         active: &mut ActiveFiles,
     ) -> Result<()> {
+        self.load_committed_with_progress(repo, model, encoder, entries, active, |_, _| Ok(()))
+    }
+
+    /// Report encoded and total uncached files, from zero, after each stored batch.
+    pub fn load_committed_with_progress<'a>(
+        &mut self,
+        repo: &Repository,
+        model: &str,
+        encoder: &dyn SemanticEncoder,
+        entries: impl Iterator<Item = &'a Entry>,
+        active: &mut ActiveFiles,
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
         let missing = self.get_many(model, entries, active)?;
+        let (total, mut done) = (missing.len(), 0);
+        progress(done, total)?;
         let mut batch = DocumentBatch::new(encoder, |files| {
             self.put_many(model, &files)?;
+            done += files.len();
+            progress(done, total)?;
             for ((path, oid), chunks) in files {
                 active.insert(path, (oid, Arc::new(chunks)));
             }

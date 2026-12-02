@@ -2,7 +2,10 @@ use std::{io, num::NonZeroUsize, path::PathBuf};
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use scry::{git::Repository, semantic::OnnxEncoder};
+use scry::{
+    git::Repository,
+    semantic::{OnnxEncoder, encoder::check_runtime},
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -59,6 +62,14 @@ enum Command {
     },
     /// Install the scry skill for Claude Code, Codex and agy in your home folder.
     InstallAgent,
+    /// Index, encode and train this repository so lookups use its full ranking.
+    Init {
+        /// Return once Git history is read and finish in the background.
+        #[arg(long)]
+        background: bool,
+        #[arg(long = scry::BACKGROUND_CHILD_FLAG, hide = true)]
+        background_child: bool,
+    },
 }
 
 #[derive(Args)]
@@ -83,13 +94,15 @@ fn main() -> Result<()> {
     };
     match cli.command {
         Command::Import { file } => scry::run_import(&repo()?, &scry::store::data_root()?, &file),
-        Command::Locate { query, json } => scry::run_locate_output(
+        Command::Locate { query, json } => scry::run_locate_command(
             &repo()?,
             &scry::store::data_root()?,
             &query,
-            &OnnxEncoder::load()?,
             json,
+            check_runtime,
+            OnnxEncoder::load,
             io::stdout().lock(),
+            io::stderr(),
         ),
         Command::Slice { path, selection } => {
             let selection = match (&selection.lines, &selection.symbol) {
@@ -129,5 +142,20 @@ fn main() -> Result<()> {
             io::stdout().lock(),
         ),
         Command::InstallAgent => scry::run_install_agent(io::stdout().lock()),
+        Command::Init {
+            background,
+            background_child,
+        } => scry::run_init(
+            &repo()?,
+            &scry::store::data_root()?,
+            match (background, background_child) {
+                (_, true) => scry::Init::BackgroundChild,
+                (true, false) => scry::Init::Background,
+                (false, false) => scry::Init::Foreground,
+            },
+            OnnxEncoder::load,
+            io::stdout().lock(),
+            io::stderr(),
+        ),
     }
 }

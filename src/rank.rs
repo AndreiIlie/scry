@@ -177,16 +177,7 @@ pub(crate) fn live(
     // Overlay rows have a NULL blob; deleted and sparse omitted paths have no row.
     let mut committed = Vec::new();
     if model.is_some() {
-        committed = overlay
-            .prepare("SELECT path, blob FROM files WHERE blob IS NOT NULL")?
-            .query_map([], |r| {
-                Ok(Entry {
-                    path: r.get(0)?,
-                    oid: r.get(1)?,
-                    is_blob: true,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        committed = committed_files(&overlay)?;
     }
     overlay.rollback()?;
     overlay.commit()?; // RELEASE the rolled-back savepoint.
@@ -251,6 +242,40 @@ pub(crate) fn live(
         )?;
     }
     Ok(results)
+}
+
+/// Refresh HEAD's history-match and file index as a lookup does, in one
+/// transaction, and list the committed files a semantic lookup reads.
+pub(crate) fn index_head(repo: &Repository, db: &mut Connection, head: &str) -> Result<Vec<Entry>> {
+    let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    history::refresh_live(&tx, head)?;
+    index::create_schema(&tx)?;
+    let changes = repo.worktree_changes(head)?;
+    let mut files = tx.savepoint()?;
+    let incomplete = matches!(
+        index::refresh(&files, repo, head, None, Some(&changes))?,
+        index::Refresh::Incomplete
+    );
+    let committed = committed_files(&files)?;
+    if incomplete {
+        files.rollback()?;
+    }
+    files.commit()?;
+    tx.commit()?;
+    Ok(committed)
+}
+
+fn committed_files(db: &Connection) -> Result<Vec<Entry>> {
+    Ok(db
+        .prepare("SELECT path, blob FROM files WHERE blob IS NOT NULL")?
+        .query_map([], |r| {
+            Ok(Entry {
+                path: r.get(0)?,
+                oid: r.get(1)?,
+                is_blob: true,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) type Scores = BTreeMap<Vec<u8>, Signals>;

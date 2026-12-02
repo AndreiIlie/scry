@@ -44,6 +44,8 @@ impl Training {
 
 /// Fit the newest usable cases, each ranked at its fix's first parent with full earlier history.
 /// Too few cases remove any saved model, so lookups use the equal-weight baseline.
+/// `progress` receives the number of cases collected after each one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn train(
     repo: &Repository,
     db: &mut Connection,
@@ -52,6 +54,7 @@ pub(crate) fn train(
     encoder: &dyn SemanticEncoder,
     max_cases: usize,
     path: &Path,
+    mut progress: impl FnMut(usize) -> Result<()>,
 ) -> Result<Training> {
     let history = db.transaction()?;
     let mut cases = Vec::new();
@@ -69,6 +72,7 @@ pub(crate) fn train(
                 skips.add("no eligible parent paths", 1);
             } else if let Some(training) = TrainingCase::new(&case.scores, &relevant) {
                 cases.push(training);
+                progress(cases.len())?;
                 if case.record.is_some() {
                     imported += 1;
                 } else {

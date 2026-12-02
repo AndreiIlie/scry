@@ -9,6 +9,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 const MODEL: &str = "lightonai/LateOn-Code-edge";
 const TOKENIZER: &str = "tokenizer.json";
@@ -47,6 +48,25 @@ fn init_runtime(explicit: Option<&Path>) -> Result<()> {
         });
     }
     init_default_runtime()
+}
+
+/// Load ONNX Runtime alone, at most once per process.
+///
+/// ort records its library as loaded even when loading fails, so a second
+/// attempt would report success with nothing loaded. Later calls repeat the
+/// first outcome instead of trying again.
+pub fn check_runtime() -> Result<()> {
+    static LOADED: Mutex<Option<bool>> = Mutex::new(None);
+    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    match *loaded {
+        Some(true) => Ok(()),
+        Some(false) => anyhow::bail!("ONNX Runtime failed to load earlier in this process."),
+        None => {
+            let result = init_runtime(env::var_os("ORT_DYLIB_PATH").as_deref().map(Path::new));
+            *loaded = Some(result.is_ok());
+            result
+        }
+    }
 }
 
 /// Load the ONNX Runtime embedded at build time from a copy in Scry's data folder.
@@ -231,7 +251,7 @@ pub struct OnnxEncoder {
 
 impl OnnxEncoder {
     pub fn load() -> Result<Self> {
-        init_runtime(env::var_os("ORT_DYLIB_PATH").as_deref().map(Path::new))?;
+        check_runtime()?;
         let files = resolve_model().with_context(|| {
             format!("Cannot load {MODEL}. Check Hugging Face access or cache a snapshot with {TOKENIZER}, {CONFIG}, and {INT8} or {FP32}.")
         })?;

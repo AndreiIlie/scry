@@ -12,12 +12,17 @@ mod slice;
 pub use slice::{Slice, run_slice};
 pub mod store;
 mod train;
+mod warmup;
+pub use warmup::BACKGROUND_CHILD_FLAG;
 
 use std::{io::Write, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use git::Repository;
-use semantic::{SemanticEncoder, adapter, cache::SemanticCache};
+use semantic::{
+    DisabledEncoder, SemanticEncoder, adapter,
+    cache::{ActiveFiles, SemanticCache},
+};
 
 pub fn run_locate(
     repo: &Repository,
@@ -27,6 +32,30 @@ pub fn run_locate(
     out: impl Write,
 ) -> Result<()> {
     run_locate_output(repo, data_dir, query, encoder, false, out)
+}
+
+/// Rank with the encoder `load_encoder` gives. While a warm-up runs, rank by text and
+/// Git history alone instead, after `check_runtime` shows ONNX Runtime still loads.
+#[allow(clippy::too_many_arguments)]
+pub fn run_locate_command<E: SemanticEncoder>(
+    repo: &Repository,
+    data_dir: &Path,
+    query: &str,
+    json: bool,
+    check_runtime: impl FnOnce() -> Result<()>,
+    load_encoder: impl FnOnce() -> Result<E>,
+    out: impl Write,
+    mut err: impl Write,
+) -> Result<()> {
+    if warmup::running(repo, data_dir)? {
+        check_runtime()?;
+        writeln!(
+            err,
+            "scry: warming up; ranked by text and Git history until it finishes"
+        )?;
+        return run_locate_output(repo, data_dir, query, &DisabledEncoder, json, out);
+    }
+    run_locate_output(repo, data_dir, query, &load_encoder()?, json, out)
 }
 
 pub fn run_locate_output(
@@ -114,7 +143,127 @@ pub fn run_train(
         .map(|_| SemanticCache::open_at(repo, data_dir))
         .transpose()?;
     let path = rank::model::path(repo, data_dir)?;
-    train::train(repo, &mut db, &head, cache, encoder, max_cases, &path)?.write(out)
+    train::train(
+        repo,
+        &mut db,
+        &head,
+        cache,
+        encoder,
+        max_cases,
+        &path,
+        |_| Ok(()),
+    )?
+    .write(out)
+}
+
+pub enum Init {
+    /// Run the whole warm-up in this process.
+    Foreground,
+    /// Read Git history here, then continue in a background process.
+    Background,
+    /// Continue a warm-up whose lock this process received as its standard input.
+    BackgroundChild,
+}
+
+/// Mine history, index HEAD, encode its committed files and train the ranker, holding
+/// the repository's warm-up throughout. Progress goes to `err`, the training report to `out`.
+pub fn run_init<E: SemanticEncoder>(
+    repo: &Repository,
+    data_dir: &Path,
+    mode: Init,
+    load_encoder: impl FnOnce() -> Result<E>,
+    out: impl Write,
+    mut err: impl Write,
+) -> Result<()> {
+    let warmup = match mode {
+        Init::BackgroundChild => None,
+        Init::Foreground | Init::Background => match warmup::start(repo, data_dir)? {
+            Some(warmup) => Some(warmup),
+            None => {
+                writeln!(
+                    err,
+                    "scry: a warm-up is already running for this repository"
+                )?;
+                return Ok(());
+            }
+        },
+    };
+    let encoder = load_encoder()?;
+    writeln!(err, "scry: reading Git history")?;
+    let mut db = store::open_at(repo, data_dir)?;
+    let head = repo.head()?;
+    store::mine(&mut db, repo, &head)?;
+    let committed = rank::index_head(repo, &mut db, &head)?;
+    writeln!(err, "scry: indexing {} files", committed.len())?;
+    if let Init::Background = mode
+        && let Some(warmup) = warmup
+    {
+        let log = warmup.detach(repo, data_dir)?;
+        writeln!(
+            err,
+            "scry: warming up in the background; log: {}",
+            log.display()
+        )?;
+        return Ok(());
+    }
+
+    let mut cache = None;
+    if let Some(model) = encoder.model_key() {
+        let mut semantic = SemanticCache::open_at(repo, data_dir)?;
+        let mut encoding = Progress::new("encoding", "files");
+        semantic.load_committed_with_progress(
+            repo,
+            model,
+            &encoder,
+            committed.iter(),
+            &mut ActiveFiles::new(),
+            |done, total| encoding.report(&mut err, done, total),
+        )?;
+        cache = Some(semantic);
+    }
+    let mut training = Progress::new("training", "cases");
+    training.report(&mut err, 0, DEFAULT_TRAIN_MAX_CASES)?;
+    let path = rank::model::path(repo, data_dir)?;
+    train::train(
+        repo,
+        &mut db,
+        &head,
+        cache,
+        &encoder,
+        DEFAULT_TRAIN_MAX_CASES,
+        &path,
+        |cases| training.report(&mut err, cases, DEFAULT_TRAIN_MAX_CASES),
+    )?
+    .write(out)?;
+    writeln!(err, "scry: ready")?;
+    drop(warmup);
+    Ok(())
+}
+
+/// Writes `scry: <verb> <done>/<total> <unit>` at zero and at each further tenth.
+struct Progress {
+    verb: &'static str,
+    unit: &'static str,
+    tenth: Option<usize>,
+}
+
+impl Progress {
+    fn new(verb: &'static str, unit: &'static str) -> Self {
+        Self {
+            verb,
+            unit,
+            tenth: None,
+        }
+    }
+
+    fn report(&mut self, err: &mut impl Write, done: usize, total: usize) -> Result<()> {
+        let tenth = (total > 0).then(|| done * 10 / total);
+        if tenth.is_some() && tenth > self.tenth {
+            self.tenth = tenth;
+            writeln!(err, "scry: {} {done}/{total} {}", self.verb, self.unit)?;
+        }
+        Ok(())
+    }
 }
 
 /// Export strictly `fix~1` query, positive, and hard-negative chunk vectors for adapter training.

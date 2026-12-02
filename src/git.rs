@@ -151,6 +151,11 @@ impl Repository {
         &self.common_dir
     }
 
+    /// The working tree's top-level folder.
+    pub fn root(&self) -> &Path {
+        &self.git.root
+    }
+
     pub fn head(&self) -> Result<String> {
         self.resolve_commit("HEAD")
     }
