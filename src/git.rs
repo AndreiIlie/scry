@@ -304,7 +304,7 @@ impl Repository {
                 output.read_exact(&mut body)?;
                 let mut end = [0];
                 output.read_exact(&mut end)?;
-                ensure!(end == [b'\n'], "invalid Git blob terminator");
+                ensure!(end[0] == b'\n', "invalid Git blob terminator");
                 visit(entry, Some(&body))?;
             }
             Ok(())
