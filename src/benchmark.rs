@@ -299,13 +299,22 @@ struct PastCase {
     case: TrainingCase,
 }
 
+// Interleaved branches each keep a model whose cases the next fix on that branch can see.
+const CACHED_MODELS: usize = 32;
+
+struct Fitted {
+    cases: Vec<usize>,
+    weights: Weights,
+}
+
 /// Train each evaluated fix's model only on cases its first parent could know.
 #[derive(Default)]
 struct WalkForward {
     pool: Vec<PastCase>,
     // The current fix's cases join the pool once all its queries are scored.
     pending: Vec<PastCase>,
-    fitted: Option<(Vec<usize>, Weights)>,
+    // Least recently used first. The current fix's model, if any, is last.
+    fitted: Vec<Fitted>,
     active: bool,
 }
 
@@ -313,10 +322,9 @@ impl WalkForward {
     /// Call with the ranker at this fix's first parent, before scoring its queries.
     fn prepare(&mut self, ranker: &BenchmarkRanker, links: &FixLinks, fix: usize) {
         self.pool.append(&mut self.pending);
-        self.active = false;
         let before = links.commits[fix].committed_at;
         let known = |c: usize| ranker.touches_contains(c);
-        let eligible: Vec<usize> = (0..self.pool.len())
+        let eligible = (0..self.pool.len())
             .filter(|&i| {
                 let past = &self.pool[i];
                 known(past.commit)
@@ -326,30 +334,47 @@ impl WalkForward {
                         .is_none_or(|r| links.links_to(r, past.commit, before, known))
             })
             .collect();
-        if eligible.len() < MIN_TRAINING_CASES {
-            return;
+        self.select(eligible);
+    }
+
+    /// Choose the model for these ascending pool indices. True when it fitted a new one.
+    fn select(&mut self, eligible: Vec<usize>) -> bool {
+        self.active = eligible.len() >= MIN_TRAINING_CASES;
+        if !self.active {
+            return false;
         }
-        self.active = true;
-        // Reuse or warm-start only from a model whose cases are all still eligible.
-        let start = match &self.fitted {
-            Some((cases, weights)) if is_subset(cases, &eligible) => {
-                if eligible.len() - cases.len() < (cases.len() / 20).max(1) {
-                    return;
-                }
-                Some(*weights)
+        // Reuse or warm-start only from the largest model whose cases are all still eligible.
+        let best = (0..self.fitted.len())
+            .filter(|&i| is_subset(&self.fitted[i].cases, &eligible))
+            .max_by_key(|&i| (self.fitted[i].cases.len(), i));
+        let mut start = None;
+        if let Some(i) = best {
+            let model = self.fitted.remove(i);
+            let added = eligible.len() - model.cases.len();
+            let reuse = added < (model.cases.len() / 20).max(1);
+            start = Some(model.weights);
+            self.fitted.push(model);
+            if reuse {
+                return false;
             }
-            _ => None,
-        };
+        }
         let cases: Vec<_> = eligible.iter().map(|&i| &self.pool[i].case).collect();
         let weights = model::fit(&cases, start.as_ref());
-        self.fitted = Some((eligible, weights));
+        self.fitted.push(Fitted {
+            cases: eligible,
+            weights,
+        });
+        if self.fitted.len() > CACHED_MODELS {
+            self.fitted.remove(0);
+        }
+        true
     }
 
     fn weights(&self) -> Option<&Weights> {
         self.fitted
-            .as_ref()
+            .last()
             .filter(|_| self.active)
-            .map(|(_, weights)| weights)
+            .map(|model| &model.weights)
     }
 }
 
@@ -404,4 +429,55 @@ pub(crate) fn evaluate(
     )?;
     report.skips = skips;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use super::*;
+    use crate::rank::model::{BM25, RECENCY, Signals};
+
+    fn past(commit: usize) -> PastCase {
+        let mut relevant = Signals::default();
+        relevant.rank[BM25] = 1;
+        relevant.strength[BM25] = 1.0;
+        relevant.rank[RECENCY] = 2;
+        let mut decoy = Signals::default();
+        decoy.rank[BM25] = 2;
+        decoy.strength[BM25] = 0.1 * (commit % 5) as f64;
+        decoy.rank[RECENCY] = 1;
+        decoy.strength[RECENCY] = 1.0;
+        let candidates =
+            BTreeMap::from([(b"decoy".to_vec(), decoy), (b"relevant".to_vec(), relevant)]);
+        let relevant = HashSet::from([b"relevant".as_slice()]);
+        PastCase {
+            commit,
+            record: None,
+            case: TrainingCase::new(&candidates, &relevant).unwrap(),
+        }
+    }
+
+    #[test]
+    fn interleaved_branches_reuse_their_own_models_without_the_others_cases() {
+        // Sixty merged cases, then two branches whose fixes alternate in time.
+        let mut walk = WalkForward {
+            pool: (0..84).map(past).collect(),
+            ..WalkForward::default()
+        };
+        let main: Vec<usize> = (0..60).collect();
+        let mut fits = usize::from(walk.select(main.clone()));
+        for k in 0..12 {
+            for branch in [60, 61] {
+                let mut eligible = main.clone();
+                eligible.extend((0..k).map(|j| branch + 2 * j));
+                fits += usize::from(walk.select(eligible.clone()));
+                assert!(walk.weights().is_some());
+                let model = walk.fitted.last().unwrap();
+                assert!(is_subset(&model.cases, &eligible), "{k} {branch}");
+            }
+        }
+        // The merged cases' fit, then one refit for every three of a branch's own cases.
+        assert_eq!(fits, 7);
+    }
 }
