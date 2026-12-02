@@ -46,7 +46,7 @@ pub fn run_slice(
     let tree = parse_tree(&path.to_string_lossy(), text)
         .context("no syntax tree available for this file")?;
     let attached = symbol::attached_attributes(&tree);
-    let mut matches = Vec::new();
+    let (mut exact, mut shown) = (Vec::new(), Vec::new());
     symbol::visit(&tree, text, |node, scope| {
         if !symbol::declares(node) {
             return Ok(());
@@ -59,17 +59,22 @@ pub fn run_slice(
                     "{}-{}\t{}\t{}",
                     def.first_line,
                     def.last_line,
-                    scope,
-                    symbol::signature(node, text)
+                    symbol::one_line(scope),
+                    symbol::one_line(&symbol::signature(node, text))
                 )?;
             }
             Slice::Symbol(target) if scope == target => {
-                matches.push(symbol::definition(node, text, &attached))
+                exact.push(symbol::definition(node, text, &attached))
+            }
+            // The scope as the skeleton shows it, for names with line breaks or tabs.
+            Slice::Symbol(target) if symbol::one_line(scope) == target => {
+                shown.push(symbol::definition(node, text, &attached))
             }
             _ => (),
         }
         Ok(())
     })?;
+    let matches = if exact.is_empty() { shown } else { exact };
     if let Slice::Symbol(scope) = selection {
         match &matches[..] {
             [found] => out.write_all(&bytes[found.bytes.clone()])?,

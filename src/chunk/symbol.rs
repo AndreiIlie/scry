@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use anyhow::Result;
 use tree_sitter::{Node, Tree};
@@ -26,11 +26,7 @@ pub(crate) fn visit<'tree>(
             if !scope.is_empty() {
                 scope.push_str("::");
             }
-            if name.contains(['\t', '\n', '\r']) {
-                scope.push_str(&one_line(name));
-            } else {
-                scope.push_str(name);
-            }
+            scope.push_str(name);
             emit(node, &scope)?;
             if namespace {
                 restore = scope.len();
@@ -54,14 +50,17 @@ pub(crate) fn visit<'tree>(
     }
 }
 
-/// Skeleton rows keep each field on one line without tabs.
-fn one_line(text: &str) -> String {
-    text.split(['\n', '\r'])
+/// Fold line breaks and tabs so a skeleton row keeps its tab-separated fields.
+pub(crate) fn one_line(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\t', '\n', '\r']) {
+        return Cow::Borrowed(text);
+    }
+    let lines: Vec<_> = text
+        .split(['\n', '\r'])
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('\t', " ")
+        .collect();
+    Cow::Owned(lines.join(" ").replace('\t', " "))
 }
 
 /// A C or C++ type specifier without a body only names a type declared elsewhere.
@@ -187,5 +186,10 @@ pub(crate) fn signature(node: Node<'_>, text: &str) -> String {
             .map(|body| body.start_byte()),
     }
     .unwrap_or(node.end_byte());
-    one_line(&text[outer.start_byte()..end])
+    text[outer.start_byte()..end]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
