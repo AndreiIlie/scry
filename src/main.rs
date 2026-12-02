@@ -57,6 +57,8 @@ enum Command {
         #[arg(long, value_name = "REV")]
         until: Option<String>,
     },
+    /// Install the scry skill for Claude Code, Codex and agy in your home folder.
+    InstallAgent,
 }
 
 #[derive(Args)]
@@ -75,14 +77,14 @@ struct Selection {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let repo = match cli.repo {
-        Some(path) => Repository::open(&path)?,
-        None => Repository::current()?,
+    let repo = || match &cli.repo {
+        Some(path) => Repository::open(path),
+        None => Repository::current(),
     };
     match cli.command {
-        Command::Import { file } => scry::run_import(&repo, &scry::store::data_root()?, &file),
+        Command::Import { file } => scry::run_import(&repo()?, &scry::store::data_root()?, &file),
         Command::Locate { query, json } => scry::run_locate_output(
-            &repo,
+            &repo()?,
             &scry::store::data_root()?,
             &query,
             &OnnxEncoder::load()?,
@@ -95,17 +97,17 @@ fn main() -> Result<()> {
                 (_, Some(scope)) => scry::Slice::Symbol(scope),
                 _ => scry::Slice::Skeleton,
             };
-            scry::run_slice(&repo, &path, selection, io::stdout().lock())
+            scry::run_slice(&repo()?, &path, selection, io::stdout().lock())
         }
         Command::Benchmark { adapter } => scry::run_benchmark(
-            &repo,
+            &repo()?,
             &scry::store::data_root()?,
             &OnnxEncoder::load()?,
             adapter.as_deref(),
             io::stdout().lock(),
         ),
         Command::Train { max_cases } => scry::run_train(
-            &repo,
+            &repo()?,
             &scry::store::data_root()?,
             &OnnxEncoder::load()?,
             max_cases.get(),
@@ -117,7 +119,7 @@ fn main() -> Result<()> {
             negatives,
             until,
         } => scry::run_export_adapter(
-            &repo,
+            &repo()?,
             &scry::store::data_root()?,
             &OnnxEncoder::load()?,
             &output,
@@ -126,5 +128,6 @@ fn main() -> Result<()> {
             until.as_deref(),
             io::stdout().lock(),
         ),
+        Command::InstallAgent => scry::run_install_agent(io::stdout().lock()),
     }
 }

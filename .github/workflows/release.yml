@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            wheel: https://files.pythonhosted.org/packages/ef/88/9cc25d2bafe6bc0d4d3c1db3ade98196d5b355c0b273e6a5dc09c5d5d0d5/onnxruntime-1.23.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+            sha256: 0f9b4ae77f8e3c9bee50c27bc1beede83f786fe1d52e99ac85aa8d65a01e9b77
+            library: onnxruntime/capi/libonnxruntime.so.1.23.2
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            wheel: https://files.pythonhosted.org/packages/3c/35/4e40f2fba272a6698d62be2cd21ddc3675edfc1a4b9ddefcc4648f115315/onnxruntime-1.23.2-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl
+            sha256: 76ff670550dc23e58ea9bc53b5149b99a44e63b34b524f7b8547469aaa0dcb8c
+            library: onnxruntime/capi/libonnxruntime.so.1.23.2
+          - target: aarch64-apple-darwin
+            os: macos-14
+            wheel: https://files.pythonhosted.org/packages/1b/9e/f748cd64161213adeef83d0cb16cb8ace1e62fa501033acdd9f9341fff57/onnxruntime-1.23.2-cp312-cp312-macosx_13_0_arm64.whl
+            sha256: b8f029a6b98d3cf5be564d52802bb50a8489ab73409fa9db0bf583eabb7c2321
+            library: onnxruntime/capi/libonnxruntime.1.23.2.dylib
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      WHEEL: ${{ matrix.wheel }}
+      WHEEL_SHA256: ${{ matrix.sha256 }}
+      LIBRARY: ${{ matrix.library }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch ONNX Runtime
+        shell: bash
+        run: |
+          curl -fsSL -o onnxruntime.whl "$WHEEL"
+          echo "$WHEEL_SHA256  onnxruntime.whl" | shasum -a 256 -c -
+          unzip -q -j onnxruntime.whl "$LIBRARY" onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt -d ort
+          echo "SCRY_ORT_LIB=$PWD/ort/$(basename "$LIBRARY")" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked --features bundled-ort
+      - name: Smoke test
+        shell: bash
+        run: |
+          target/release/scry locate "load the bundled ONNX Runtime" | tee locate.txt
+          test -s locate.txt
+      - name: Package
+        shell: bash
+        run: |
+          name="scry-$TARGET"
+          mkdir -p "dist/$name"
+          cp target/release/scry LICENSE "dist/$name/"
+          mkdir "dist/$name/onnxruntime"
+          cp ort/LICENSE ort/ThirdPartyNotices.txt "dist/$name/onnxruntime/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scry-${{ matrix.target }}
+          path: dist/scry-*.tar.gz*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes dist/*

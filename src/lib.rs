@@ -1,3 +1,5 @@
+mod agent;
+pub use agent::run_install_agent;
 mod benchmark;
 pub mod chunk;
 mod export;

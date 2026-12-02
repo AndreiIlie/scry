@@ -42,5 +42,9 @@ tree-sitter-toml-ng = "0.7"
 tree-sitter-typescript = "0.23"
 tree-sitter-yaml = "0.7"
 
+[features]
+# Embed the ONNX Runtime library named by SCRY_ORT_LIB at build time (release builds).
+bundled-ort = []
+
 [dev-dependencies]
 tempfile = "3"

@@ -1,6 +1,6 @@
 use super::SemanticEncoder;
 use crate::chunk::CHUNKER_VERSION;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use hf_hub::{Cache, Repo, RepoType, api::sync::ApiBuilder};
 use ndarray::Array2;
 use next_plaid_onnx::{Colbert, ExecutionProvider};
@@ -25,6 +25,7 @@ fn load_library(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "bundled-ort"))]
 fn probe_prefix(prefix: &Path, pattern: &str) -> bool {
     let Some(prefix) = prefix.to_str() else {
         return false;
@@ -45,6 +46,60 @@ fn init_runtime(explicit: Option<&Path>) -> Result<()> {
             )
         });
     }
+    init_default_runtime()
+}
+
+/// Load the ONNX Runtime embedded at build time from a copy in Scry's data folder.
+#[cfg(feature = "bundled-ort")]
+fn init_default_runtime() -> Result<()> {
+    const BUNDLED: &[u8] = include_bytes!(env!(
+        "SCRY_ORT_LIB",
+        "Set SCRY_ORT_LIB to the absolute path of the ONNX Runtime library to embed with bundled-ort."
+    ));
+    let dir = crate::store::data_root()?
+        .join("onnxruntime")
+        .join(format!("1.{}", ort::MINOR_VERSION));
+    let path = write_library(&dir, BUNDLED)?;
+    load_library(&path).with_context(|| {
+        format!(
+            "Cannot load the bundled ONNX Runtime from '{}'.",
+            path.display()
+        )
+    })
+}
+
+/// Write `bytes` as the runtime library in `dir`, keeping an identical existing copy.
+#[cfg(any(feature = "bundled-ort", test))]
+fn write_library(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    const NAME: &str = if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
+    };
+    let path = dir.join(NAME);
+    if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64)
+        && fs::read(&path).is_ok_and(|existing| existing == bytes)
+    {
+        return Ok(path);
+    }
+    let temp = dir.join(format!(".{NAME}.{}", std::process::id()));
+    fs::create_dir_all(dir)
+        .and_then(|()| fs::write(&temp, bytes))
+        .and_then(|()| fs::rename(&temp, &path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+        .with_context(|| {
+            format!(
+                "Cannot write the bundled ONNX Runtime to '{}'.",
+                path.display()
+            )
+        })?;
+    Ok(path)
+}
+
+#[cfg(not(feature = "bundled-ort"))]
+fn init_default_runtime() -> Result<()> {
     for name in ["libonnxruntime.so", "libonnxruntime.so.1"] {
         if load_library(Path::new(name)).is_ok() {
             return Ok(());
@@ -79,7 +134,7 @@ fn init_runtime(explicit: Option<&Path>) -> Result<()> {
     if uv.is_some_and(|p| probe_prefix(&p, "archive-v*/*/onnxruntime/capi/libonnxruntime.so*")) {
         return Ok(());
     }
-    bail!("Cannot find a compatible ONNX Runtime. {RUNTIME_HELP}")
+    anyhow::bail!("Cannot find a compatible ONNX Runtime. {RUNTIME_HELP}")
 }
 
 struct ModelFiles {
@@ -237,6 +292,22 @@ mod tests {
         ] {
             assert!(err.contains(required), "{err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_library_is_written_once_and_replaced_when_different() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("onnxruntime/1.23");
+        let path = write_library(&dir, b"runtime").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"runtime");
+        let inode = fs::metadata(&path).unwrap().ino();
+        assert_eq!(write_library(&dir, b"runtime").unwrap(), path);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(write_library(&dir, b"newer runtime").unwrap(), path);
+        assert_eq!(fs::read(&path).unwrap(), b"newer runtime");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
