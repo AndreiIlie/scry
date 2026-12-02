@@ -48,9 +48,8 @@ scry slice src/cache.rs --skeleton                # declarations in source order
 - When several definitions share a scope, the error lists their line ranges: slice one with `--lines`.
 - `--skeleton` prints one declaration per line: its range, scope and signature, separated by tabs.
 - `--symbol` and `--skeleton` need a language scry parses; `--lines` works on any UTF-8 text file.
-- `slice` reads the file as it is now, while `locate` lines describe the contents it scored: after an edit, take ranges from `--skeleton` again.
+- `slice` reads the file as it is now, while `locate` lines describe the contents it scored: after an edit, run `locate` again before slicing by line.
 
 ## When scry is unavailable
 
-If `scry` is missing, or reports that ONNX Runtime or the model cannot load, tell the user its message and read the files directly.
-`slice` needs neither the runtime nor the model.
+If `scry` is missing, or reports that ONNX Runtime or the model cannot load, stop and tell the user its message.

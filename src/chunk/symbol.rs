@@ -22,11 +22,13 @@ pub(crate) fn visit<'tree>(
             scope.truncate(parent_len);
         }
         let mut restore = scope.len();
-        if let Some(name) = scope_name(node, text).filter(|name| !name.is_empty()) {
+        let name = scope_name(node, text).filter(|_| declares(node));
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
             if !scope.is_empty() {
                 scope.push_str("::");
             }
-            scope.push_str(name);
+            // Skeleton rows keep each field on one line.
+            scope.push_str(&name.split_whitespace().collect::<Vec<_>>().join(" "));
             emit(node, &scope)?;
             if namespace {
                 restore = scope.len();
@@ -48,6 +50,14 @@ pub(crate) fn visit<'tree>(
             (parent_len, restore) = parents.pop().expect("parent cursor has a scope");
         }
     }
+}
+
+/// A C or C++ type specifier without a body only names a type declared elsewhere.
+fn declares(node: Node<'_>) -> bool {
+    !matches!(
+        node.kind(),
+        "struct_specifier" | "class_specifier" | "enum_specifier" | "union_specifier"
+    ) || node.child_by_field_name("body").is_some()
 }
 
 fn declaration(mut node: Node<'_>) -> Node<'_> {
@@ -78,15 +88,29 @@ pub(crate) struct Definition {
     pub last_line: usize,
 }
 
+/// The first Rust attribute attached to `item`, even across comments between them.
+fn attached_attribute(item: Node<'_>) -> Option<Node<'_>> {
+    let parent = item.parent()?;
+    let mut first = None;
+    // One forward pass: stepping back sibling by sibling rescans the parent each time.
+    for sibling in parent.named_children(&mut parent.walk()) {
+        if sibling.id() == item.id() {
+            return first;
+        }
+        match sibling.kind() {
+            "attribute_item" => {
+                first.get_or_insert(sibling);
+            }
+            "line_comment" | "block_comment" => {}
+            _ => first = None,
+        }
+    }
+    None
+}
+
 pub(crate) fn definition(node: Node<'_>, text: &str) -> Definition {
     let outer = declaration(node);
-    let mut first = outer;
-    while let Some(attribute) = first
-        .prev_named_sibling()
-        .filter(|n| n.kind() == "attribute_item")
-    {
-        first = attribute;
-    }
+    let first = attached_attribute(outer).unwrap_or(outer);
     let start = first.start_byte();
     let line_start = start - first.start_position().column;
     let start = if text[line_start..start].trim().is_empty() {
@@ -144,9 +168,7 @@ pub(crate) fn signature(node: Node<'_>, text: &str) -> String {
     }
     .unwrap_or(node.end_byte());
     text[outer.start_byte()..end]
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }

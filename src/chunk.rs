@@ -209,10 +209,15 @@ enum Part<'tree> {
     Text(Range<usize>, Scope),
 }
 
-pub(crate) fn syntax_tree(path: &str, text: &str) -> Option<Tree> {
+/// The chunker's tree: larger files keep plain-text chunks.
+fn syntax_tree(path: &str, text: &str) -> Option<Tree> {
     if text.len() > PARSE_LIMIT {
         return None;
     }
+    parse_tree(path, text)
+}
+
+pub(crate) fn parse_tree(path: &str, text: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&language(path)?).ok()?;
     let tree = parser.parse(text, None)?;

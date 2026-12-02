@@ -1,7 +1,7 @@
 use std::{io::Write, path::Path};
 
 use crate::{
-    chunk::{symbol, syntax_tree},
+    chunk::{parse_tree, symbol},
     git::Repository,
     index,
 };
@@ -43,7 +43,7 @@ pub fn run_slice(
         bail!("line range {range} outside file");
     }
 
-    let tree = syntax_tree(&path.to_string_lossy(), text)
+    let tree = parse_tree(&path.to_string_lossy(), text)
         .context("no syntax tree available for this file")?;
     let mut matches = Vec::new();
     symbol::visit(&tree, text, |node, scope| {
