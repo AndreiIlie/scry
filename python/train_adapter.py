@@ -2,10 +2,10 @@
 """Train a per-repository 48x48 residual query adapter for scry.
 
 Reads a strictly fix~1 dataset exported by `scry export-adapter` (`manifest.json`
-and `vectors.bin`), trains a zero-initialized residual query transform on CUDA
-(with automatic CPU fallback) using multi-positive InfoNCE over exact file-level
-MaxSim and chronological validation early stopping, and writes `adapter.json`
-atomically.
+and its content-addressed binary vectors file), trains a zero-initialized residual
+query transform on CUDA (with automatic CPU fallback) using multi-positive InfoNCE
+over exact file-level MaxSim and chronological validation early stopping, and writes
+`adapter.json` atomically.
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ def load_dataset(dataset_dir: Path) -> AdapterDataset:
         raise ValueError(f"invalid embedding dimension in manifest: {dim}")
 
     vectors_name = str(manifest["vectors_file"])
-    if Path(vectors_name).name != vectors_name:
+    if vectors_name in {"", ".", ".."} or Path(vectors_name).name != vectors_name:
         raise ValueError(f"invalid vectors_file in manifest: {vectors_name!r}")
 
     vectors_path = dataset_dir / vectors_name
@@ -97,15 +97,33 @@ def load_dataset(dataset_dir: Path) -> AdapterDataset:
     if not isinstance(expected_sha256, str) or not expected_sha256:
         raise ValueError("manifest is missing vectors_sha256 integrity digest")
 
-    raw_bytes = vectors_path.read_bytes()
-    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    hasher = hashlib.sha256()
+    with vectors_path.open("rb") as handle:
+        expected_size = os.fstat(handle.fileno()).st_size
+        raw = bytearray(expected_size)
+        pos = 0
+        with memoryview(raw) as view:
+            while pos < expected_size:
+                n = handle.readinto(view[pos:])
+                if not n:
+                    break
+                hasher.update(view[pos : pos + n])
+                pos += n
+        if pos < len(raw):
+            del raw[pos:]
+        else:
+            extra = handle.read()
+            if extra:
+                hasher.update(extra)
+                raw.extend(extra)
+
+    actual_sha256 = hasher.hexdigest()
     if actual_sha256 != expected_sha256:
         raise ValueError(
             f"{vectors_path} SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256}); "
             "re-run `scry export-adapter` to write a consistent dataset"
         )
 
-    raw = bytearray(raw_bytes)
     raw_len = len(raw)
 
     def read_matrix(offset: int, rows: int, dtype: torch.dtype, itemsize: int) -> torch.Tensor:
@@ -116,10 +134,9 @@ def load_dataset(dataset_dir: Path) -> AdapterDataset:
             raise ValueError(
                 f"tensor slice [{offset}:{offset + byte_len}] exceeds {vectors_path} ({raw_len} bytes)"
             )
-        tensor = torch.frombuffer(
+        return torch.frombuffer(
             raw, dtype=dtype, count=rows * dim, offset=offset
         ).view(rows, dim)
-        return tensor.clone()
 
     files: list[list[torch.Tensor]] = []
     for file_entry in manifest["files"]:
@@ -355,7 +372,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "dataset_dir",
         type=Path,
-        help="Directory exported by `scry export-adapter` (containing manifest.json and vectors.bin).",
+        help="Directory exported by `scry export-adapter` (containing manifest.json and its vectors file).",
     )
     parser.add_argument(
         "--output",

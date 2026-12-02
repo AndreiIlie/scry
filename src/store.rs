@@ -32,19 +32,34 @@ pub fn repo_data_dir(repo: &Repository, data: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
-/// Write a file through a unique sibling temporary file, fsync, and atomic rename.
-pub(crate) fn write_atomic(
-    path: &Path,
-    write_fn: impl FnOnce(&mut fs::File) -> Result<()>,
-) -> Result<()> {
-    let directory = path.parent().context("missing parent directory")?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("output");
+/// Acquire an exclusive advisory lock for a directory (using the directory fd on Unix).
+pub(crate) fn lock_directory(directory: &Path, non_unix_lock: &Path) -> Result<fs::File> {
+    #[cfg(unix)]
+    let _ = non_unix_lock;
+    #[cfg(unix)]
+    let lock = fs::File::open(directory);
+    #[cfg(not(unix))]
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(non_unix_lock);
+    let lock = lock.with_context(|| format!("opening lock for {}", directory.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking {}", directory.display()))?;
+    Ok(lock)
+}
+
+/// Write a file through a unique sibling temporary file, fsync, and atomic rename to the path
+/// returned by `write_fn`.
+pub(crate) fn write_atomic_in(
+    directory: &Path,
+    temp_name: &str,
+    write_fn: impl FnOnce(&mut fs::File) -> Result<PathBuf>,
+) -> Result<PathBuf> {
     let (temporary, mut file) = (0..)
         .find_map(|n| {
-            let candidate = directory.join(format!(".{name}.{}.{n}.tmp", process::id()));
+            let candidate = directory.join(format!(".{temp_name}.{}.{n}.tmp", process::id()));
             match fs::File::options()
                 .write(true)
                 .create_new(true)
@@ -56,14 +71,34 @@ pub(crate) fn write_atomic(
         })
         .unwrap()
         .with_context(|| format!("creating a temporary file in {}", directory.display()))?;
-    let result = write_fn(&mut file)
-        .and_then(|()| file.sync_all().map_err(Into::into))
-        .and_then(|()| fs::rename(&temporary, path).map_err(Into::into));
+    let result = write_fn(&mut file).and_then(|target| {
+        file.sync_all()?;
+        fs::rename(&temporary, &target)?;
+        Ok(target)
+    });
     if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("writing {}", path.display()));
+        return Err(error).with_context(|| format!("writing in {}", directory.display()));
     }
-    Ok(())
+    result
+}
+
+/// Write a file through a unique sibling temporary file, fsync, and atomic rename.
+pub(crate) fn write_atomic(
+    path: &Path,
+    write_fn: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    let directory = path.parent().context("missing parent directory")?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    write_atomic_in(directory, name, |file| {
+        write_fn(file)?;
+        Ok(path.to_owned())
+    })
+    .map(|_| ())
+    .with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
@@ -106,18 +141,10 @@ pub(crate) fn open_wal(path: &Path, schemas: &[&str]) -> Result<Connection> {
     const TIMEOUT: Duration = Duration::from_secs(30);
     // Two first openers of an empty database can both try to unlink its new WAL.
     // Hold a separate lock until SQLite has written the schema and the first page.
-    #[cfg(unix)]
-    let lock = fs::File::open(path.parent().context("missing database directory")?);
-    #[cfg(not(unix))]
-    let lock = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"));
-    let lock =
-        lock.with_context(|| format!("opening initialization lock for {}", path.display()))?;
-    lock.lock()
-        .with_context(|| format!("locking initialization of {}", path.display()))?;
+    let lock = lock_directory(
+        path.parent().context("missing database directory")?,
+        &path.with_extension("lock"),
+    )?;
 
     let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     // An existing connection can still hold SQLite locks during initialization.

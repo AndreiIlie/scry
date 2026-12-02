@@ -242,28 +242,39 @@ pub(crate) fn chronological(history: &Connection, head: &str) -> Result<Vec<Comm
     Ok(commits)
 }
 
-pub(crate) struct EligibleCommit<'a> {
+pub(crate) struct EligibleFix<'a, 'b> {
+    pub index: usize,
+    pub commit: &'a Commit,
     pub parent: &'a str,
-    pub queries: Vec<(Option<usize>, &'a str)>,
-    pub changes: Option<Vec<Change>>,
+    pub queries: Vec<(Option<usize>, &'b str)>,
+    pub delta: Vec<Change>,
+}
+
+struct EligibleCommit<'a, 'b> {
+    parent: &'a str,
+    queries: Vec<(Option<usize>, &'b str)>,
+    changes: Option<Vec<Change>>,
 }
 
 /// Check whether `commit` supplies imported or fallback Git-message queries, recording any skip.
-pub(crate) fn eligible_commit<'a>(
+fn eligible_commit<'a, 'b>(
     repo: &Repository,
     touched_paths: &mut rusqlite::Statement<'_>,
-    imports: &'a history::ImportedCases,
+    imports: &'b history::ImportedCases,
     commit: &'a Commit,
     newest_first: bool,
     skips: &mut Skips,
-) -> Result<Option<EligibleCommit<'a>>> {
+) -> Result<Option<EligibleCommit<'a, 'b>>>
+where
+    'a: 'b,
+{
     let imported = imports.by_fix.get(&commit.hash);
     let Some(parent) = commit.parents.first() else {
         skips.add("no first parent", imported.map_or(1, Vec::len));
         return Ok(None);
     };
     let mut changes = None;
-    let mut queries: Vec<(Option<usize>, &'a str)> = if let Some(texts) = imported {
+    let mut queries: Vec<(Option<usize>, &'b str)> = if let Some(texts) = imported {
         let records = imports.records[&commit.hash].iter().map(|&r| Some(r));
         records.zip(texts.iter().map(String::as_str)).collect()
     } else {
@@ -295,6 +306,68 @@ pub(crate) fn eligible_commit<'a>(
     }))
 }
 
+/// Walk eligible historical fixes in chronological (or reverse) order with shared import-skip
+/// accounting, touched-path filtering, and first-parent diff resolution.
+pub(crate) fn visit_eligible_commits<'a>(
+    repo: &Repository,
+    history: &Connection,
+    commits: &'a [Commit],
+    links: &FixLinks<'a>,
+    snapshot_cutoff: Option<i64>,
+    newest_first: bool,
+    mut visit: impl for<'b> FnMut(EligibleFix<'a, 'b>, &mut Skips) -> Result<ControlFlow<()>>,
+) -> Result<Skips> {
+    let imports = match snapshot_cutoff {
+        Some(before) => links.resolve_before(before)?,
+        None => links.resolve()?,
+    };
+    let mut skips = Skips::default();
+    skips.add("missing fix link", imports.missing_link);
+    skips.add("ambiguous fix link", imports.ambiguous_link);
+    skips.add("missing pre-fix text", imports.missing_pre_fix_text);
+
+    let mut touched_paths =
+        history.prepare("SELECT count(*) FROM commit_paths WHERE commit_hash = ?")?;
+    for step in 0..commits.len() {
+        let index = if newest_first {
+            commits.len() - 1 - step
+        } else {
+            step
+        };
+        let commit = &commits[index];
+        let Some(EligibleCommit {
+            parent,
+            queries,
+            changes,
+        }) = eligible_commit(
+            repo,
+            &mut touched_paths,
+            &imports,
+            commit,
+            newest_first,
+            &mut skips,
+        )?
+        else {
+            continue;
+        };
+        let delta = match changes {
+            Some(delta) => delta,
+            None => repo.changes(Some(parent), &commit.hash)?,
+        };
+        let fix = EligibleFix {
+            index,
+            commit,
+            parent,
+            queries,
+            delta,
+        };
+        if visit(fix, &mut skips)?.is_break() {
+            break;
+        }
+    }
+    Ok(skips)
+}
+
 /// Rank each eligible fix's queries at its first parent, oldest first unless
 /// newest_first, which also reverses the imported queries within a fix.
 /// The visitor can stop the walk before any older commit is read.
@@ -309,63 +382,39 @@ pub(crate) fn visit_cases(
 ) -> Result<Skips> {
     let commits = chronological(history, head)?;
     let links = FixLinks::new(history, &commits)?;
-    let imports = links.resolve()?;
-    let mut skips = Skips::default();
-    skips.add("missing fix link", imports.missing_link);
-    skips.add("ambiguous fix link", imports.ambiguous_link);
-    skips.add("missing pre-fix text", imports.missing_pre_fix_text);
-
     let mut ranker = BenchmarkRanker::new(repo, history, &links, semantic_cache, encoder)?;
-    let mut touched_paths =
-        history.prepare("SELECT count(*) FROM commit_paths WHERE commit_hash = ?")?;
     let mut previous: Option<(&str, &str, Vec<Change>)> = None;
-    for step in 0..commits.len() {
-        let index = if newest_first {
-            commits.len() - 1 - step
-        } else {
-            step
-        };
-        let commit = &commits[index];
-        let Some(EligibleCommit {
-            parent,
-            queries,
-            mut changes,
-        }) = eligible_commit(
-            repo,
-            &mut touched_paths,
-            &imports,
-            commit,
-            newest_first,
-            &mut skips,
-        )?
-        else {
-            continue;
-        };
-        for (n, (record, query)) in queries.into_iter().enumerate() {
-            let prior_delta =
-                previous
-                    .as_ref()
-                    .map(|(base, tip, changes)| TreeDelta { base, tip, changes });
-            let outcome = ranker.at_commit(parent, commit.committed_at, query, prior_delta)?;
-            let delta = match &changes {
-                Some(delta) => delta,
-                None => changes.insert(repo.changes(Some(parent), &commit.hash)?),
-            };
-            let case = Case {
-                commit: index,
-                record,
-                first: n == 0,
-                scores: outcome.scores,
-                query_embedding: outcome.query_embedding,
-                changes: delta,
-            };
-            if visit(&ranker, &links, case, &mut skips)?.is_break() {
-                return Ok(skips);
+    visit_eligible_commits(
+        repo,
+        history,
+        &commits,
+        &links,
+        None,
+        newest_first,
+        |fix, skips| {
+            for (n, (record, query)) in fix.queries.into_iter().enumerate() {
+                let prior_delta =
+                    previous
+                        .as_ref()
+                        .map(|(base, tip, changes)| TreeDelta { base, tip, changes });
+                let outcome =
+                    ranker.at_commit(fix.parent, fix.commit.committed_at, query, prior_delta)?;
+                let case = Case {
+                    commit: fix.index,
+                    record,
+                    first: n == 0,
+                    scores: outcome.scores,
+                    query_embedding: outcome.query_embedding,
+                    changes: &fix.delta,
+                };
+                if visit(&ranker, &links, case, skips)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
             }
-        }
-        previous = changes.map(|delta| (parent, commit.hash.as_str(), delta));
-    }
-    Ok(skips)
+            previous = Some((fix.parent, fix.commit.hash.as_str(), fix.delta));
+            Ok(ControlFlow::Continue(()))
+        },
+    )
 }
 
 struct PastCase {
@@ -500,16 +549,20 @@ pub(crate) fn evaluate(
                 walk.weights(),
             );
             if let Some(bench_adapter) = &bench_adapter
-                && let Some(cutoff) = &bench_adapter.cutoff
-                && let Some(&cutoff_idx) = links.by_hash.get(cutoff.commit.as_str())
+                && let Some(&cutoff_idx) = links.by_hash.get(bench_adapter.cutoff.commit.as_str())
                 && ranker.touches_contains(cutoff_idx)
-                && links.commits[case.commit].committed_at > cutoff.committed_at
+                && links.commits[case.commit].committed_at > bench_adapter.cutoff.committed_at
             {
                 let adapted = if let (Some(adapter), Some(query_embedding)) =
                     (&bench_adapter.adapter, &case.query_embedding)
                 {
-                    let transformed = adapter.transform(query_embedding)?;
-                    Some(ranker.with_adapted_semantic(&case.scores, &transformed))
+                    if adapter.is_identity() {
+                        adapter.validate_query_dim(query_embedding)?;
+                        None
+                    } else {
+                        let transformed = adapter.transform(query_embedding)?;
+                        Some(ranker.with_adapted_semantic(&case.scores, &transformed))
+                    }
                 } else {
                     None
                 };

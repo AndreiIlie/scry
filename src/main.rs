@@ -34,7 +34,7 @@ enum Command {
     },
     /// Export strictly fix~1 query, positive, and hard-negative chunk vectors for adapter training.
     ExportAdapter {
-        /// Directory where manifest.json and vectors.bin will be written.
+        /// Directory where manifest.json and the binary vectors file will be written.
         output: PathBuf,
         /// Export at most this many of the newest usable cases.
         #[arg(long, value_name = "N", default_value_t = NonZeroUsize::new(scry::DEFAULT_TRAIN_MAX_CASES).unwrap())]

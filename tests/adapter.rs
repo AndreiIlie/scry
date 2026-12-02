@@ -237,23 +237,26 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
     assert_eq!(field(&report, "Imported cases"), "0");
     assert_eq!(field(&report, "Cutoff commit"), c4);
 
-    // No temp files left behind.
+    let manifest: Value = serde_json::from_slice(&fs::read(out_dir.join("manifest.json"))?)?;
+    let vectors_file = manifest["vectors_file"].as_str().unwrap().to_owned();
+    let vectors = fs::read(out_dir.join(&vectors_file))?;
+    let expected_sha = format!("{:x}", Sha256::digest(&vectors));
+    assert_eq!(vectors_file, format!("vectors-{expected_sha}.bin"));
+    assert_eq!(manifest["vectors_sha256"], expected_sha);
+
+    // No temp files or stale vector files left behind.
     let mut entries: Vec<_> = fs::read_dir(&out_dir)?
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     entries.sort();
-    assert_eq!(entries, ["manifest.json", "vectors.bin"]);
+    let mut expected_entries = vec!["manifest.json".to_owned(), vectors_file.clone()];
+    expected_entries.sort();
+    assert_eq!(entries, expected_entries);
 
-    let manifest: Value = serde_json::from_slice(&fs::read(out_dir.join("manifest.json"))?)?;
-    let vectors = fs::read(out_dir.join("vectors.bin"))?;
     assert_eq!(manifest["schema_version"], 1);
     assert_eq!(manifest["model_key"], "lateon-48-fixture");
     assert_eq!(manifest["dim"], DIM);
     assert_eq!(manifest["cutoff_commit"], c4);
-    assert_eq!(
-        manifest["vectors_sha256"],
-        format!("{:x}", Sha256::digest(&vectors))
-    );
 
     let files = manifest["files"].as_array().unwrap();
     let cases = manifest["cases"].as_array().unwrap();
@@ -373,6 +376,72 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
         serde_json::from_slice(&fs::read(cutoff_dir.join("manifest.json"))?)?;
     assert_eq!(cutoff_manifest["cases"].as_array().unwrap().len(), 1);
     assert_eq!(cutoff_manifest["cases"][0]["commit"], c3);
+
+    // Re-exporting into the same directory replaces manifest.json and removes superseded vectors;
+    // concurrent exports serialize cleanly and leave a consistent manifest + vectors pair.
+    let shared_dir = f.home.join("export-reexport");
+    scry::run_export_adapter(
+        &repo,
+        &f.data_root(),
+        &enc,
+        &shared_dir,
+        2,
+        2,
+        None,
+        Vec::new(),
+    )?;
+    let first_manifest: Value =
+        serde_json::from_slice(&fs::read(shared_dir.join("manifest.json"))?)?;
+    let first_vectors = first_manifest["vectors_file"].as_str().unwrap().to_owned();
+    scry::run_export_adapter(
+        &repo,
+        &f.data_root(),
+        &enc,
+        &shared_dir,
+        200,
+        16,
+        Some(&c3),
+        Vec::new(),
+    )?;
+    let second_manifest: Value =
+        serde_json::from_slice(&fs::read(shared_dir.join("manifest.json"))?)?;
+    let second_vectors = second_manifest["vectors_file"].as_str().unwrap().to_owned();
+    assert_ne!(first_vectors, second_vectors);
+    assert!(!shared_dir.join(&first_vectors).exists());
+    assert!(shared_dir.join(&second_vectors).exists());
+
+    std::thread::scope(|scope| -> Result<()> {
+        let h1 = scope.spawn(|| -> Result<()> {
+            let r = Repository::open(&f.repo)?;
+            let e = Axis48Encoder::default();
+            scry::run_export_adapter(&r, &f.data_root(), &e, &shared_dir, 2, 2, None, Vec::new())
+        });
+        let h2 = scope.spawn(|| -> Result<()> {
+            let r = Repository::open(&f.repo)?;
+            let e = Axis48Encoder::default();
+            scry::run_export_adapter(
+                &r,
+                &f.data_root(),
+                &e,
+                &shared_dir,
+                200,
+                16,
+                Some(&c3),
+                Vec::new(),
+            )
+        });
+        h1.join().expect("export thread 1 panicked")?;
+        h2.join().expect("export thread 2 panicked")?;
+        Ok(())
+    })?;
+    let final_manifest: Value =
+        serde_json::from_slice(&fs::read(shared_dir.join("manifest.json"))?)?;
+    let final_vectors_name = final_manifest["vectors_file"].as_str().unwrap();
+    let final_vectors = fs::read(shared_dir.join(final_vectors_name))?;
+    assert_eq!(
+        final_manifest["vectors_sha256"],
+        format!("{:x}", Sha256::digest(&final_vectors))
+    );
 
     // Invalid parameters and DisabledEncoder are rejected cleanly.
     assert!(
@@ -521,6 +590,48 @@ fn benchmark_adapter_enforces_cutoff_reachability_and_compares_holdout_metrics()
     assert_eq!(field(&unknown_report, "Adapter cases"), "1");
     assert_eq!(field(&unknown_report, "Adapter baseline MRR"), "0.500000");
     assert_eq!(field(&unknown_report, "Adapter MRR"), "0.500000");
+
+    // Epoch-0 exact-identity adapter (l2_normalize: false, zero weights/bias) reuses baseline
+    // scores without re-scoring while still enforcing query dimension validation.
+    let exact_identity = f.home.join("exact-identity-adapter.json");
+    fs::write(
+        &exact_identity,
+        json!({
+            "schema_version": 1,
+            "model_key": "lateon-48-fixture",
+            "dim": DIM,
+            "l2_normalize": false,
+            "weight": vec![vec![0.0_f32; DIM]; DIM],
+            "bias": vec![0.0_f32; DIM],
+            "cutoff_commit": cutoff_commit,
+            "cutoff_committed_at": cutoff_time,
+        })
+        .to_string(),
+    )?;
+    let identity_report = f.benchmark_output_with_adapter(&f.repo, &enc, Some(&exact_identity))?;
+    assert_eq!(field(&identity_report, "Adapter cases"), "1");
+    assert_eq!(field(&identity_report, "Adapter baseline MRR"), "0.500000");
+    assert_eq!(field(&identity_report, "Adapter MRR"), "0.500000");
+
+    let wrong_dim_identity = f.home.join("wrong-dim-identity.json");
+    fs::write(
+        &wrong_dim_identity,
+        json!({
+            "schema_version": 1,
+            "model_key": "lateon-48-fixture",
+            "dim": 4,
+            "l2_normalize": false,
+            "weight": vec![vec![0.0_f32; 4]; 4],
+            "bias": vec![0.0_f32; 4],
+            "cutoff_commit": cutoff_commit,
+            "cutoff_committed_at": cutoff_time,
+        })
+        .to_string(),
+    )?;
+    assert!(
+        f.benchmark_output_with_adapter(&f.repo, &enc, Some(&wrong_dim_identity))
+            .is_err()
+    );
 
     // Non-existent --adapter path fails loudly.
     assert!(

@@ -29,7 +29,7 @@ pub struct Commit {
     pub message: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Entry {
     pub path: Vec<u8>,
     pub oid: String,

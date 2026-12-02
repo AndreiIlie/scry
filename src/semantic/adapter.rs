@@ -58,7 +58,7 @@ pub struct QueryAdapter {
 
 #[derive(Debug, Clone)]
 pub struct BenchmarkAdapter {
-    pub cutoff: Option<AdapterCutoff>,
+    pub cutoff: AdapterCutoff,
     pub adapter: Option<QueryAdapter>,
 }
 
@@ -119,14 +119,23 @@ impl QueryAdapter {
         self.dim
     }
 
-    /// Apply `q' = L2Norm(q + q @ W^T + b)` row-wise to a query token matrix.
-    pub fn transform(&self, query: &Array2<f32>) -> Result<Array2<f32>> {
+    pub fn is_identity(&self) -> bool {
+        self.is_identity
+    }
+
+    pub fn validate_query_dim(&self, query: &Array2<f32>) -> Result<()> {
         ensure!(
             query.ncols() == self.dim,
             "adapter dimension {} does not match query dimension {}",
             self.dim,
             query.ncols()
         );
+        Ok(())
+    }
+
+    /// Apply `q' = L2Norm(q + q @ W^T + b)` row-wise to a query token matrix.
+    pub fn transform(&self, query: &Array2<f32>) -> Result<Array2<f32>> {
+        self.validate_query_dim(query)?;
         if query.nrows() == 0 || self.is_identity {
             return Ok(query.clone());
         }
@@ -151,7 +160,11 @@ pub fn path(repo: &Repository, data: &Path) -> Result<PathBuf> {
     Ok(store::repo_data_dir(repo, data)?.join("adapter.json"))
 }
 
-fn parse_adapter_file(bytes: &[u8], path: &Path) -> Result<Option<AdapterFile>> {
+fn load_from_bytes(
+    bytes: &[u8],
+    path: &Path,
+    model_key: Option<&str>,
+) -> Result<Option<QueryAdapter>> {
     #[derive(Deserialize)]
     struct Version {
         schema_version: u64,
@@ -162,7 +175,8 @@ fn parse_adapter_file(bytes: &[u8], path: &Path) -> Result<Option<AdapterFile>> 
         return Ok(None);
     }
     let file: AdapterFile = serde_json::from_slice(bytes).with_context(invalid)?;
-    Ok(Some(file))
+    let adapter = QueryAdapter::from_file(&file, path)?;
+    Ok((model_key == Some(file.model_key.as_str())).then_some(adapter))
 }
 
 /// Load an optional repo-local adapter for `scry locate`.
@@ -172,11 +186,7 @@ pub fn load(path: &Path, model_key: Option<&str>) -> Result<Option<QueryAdapter>
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         bytes => bytes.with_context(|| format!("reading {}", path.display()))?,
     };
-    let Some(file) = parse_adapter_file(&bytes, path)? else {
-        return Ok(None);
-    };
-    let adapter = QueryAdapter::from_file(&file, path)?;
-    Ok((model_key == Some(file.model_key.as_str())).then_some(adapter))
+    load_from_bytes(&bytes, path, model_key)
 }
 
 /// Load an explicit adapter for `scry benchmark --adapter <PATH>`.
@@ -184,8 +194,7 @@ pub fn load(path: &Path, model_key: Option<&str>) -> Result<Option<QueryAdapter>
 /// identity on unknown schema version or `model_key` mismatch while preserving the cutoff.
 pub fn load_for_benchmark(path: &Path, model_key: Option<&str>) -> Result<BenchmarkAdapter> {
     #[derive(Deserialize)]
-    struct BenchmarkHeader {
-        schema_version: u64,
+    struct CutoffHeader {
         #[serde(default)]
         cutoff_commit: Option<String>,
         #[serde(default)]
@@ -194,7 +203,7 @@ pub fn load_for_benchmark(path: &Path, model_key: Option<&str>) -> Result<Benchm
 
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let invalid = || format!("invalid adapter {}", path.display());
-    let header: BenchmarkHeader = serde_json::from_slice(&bytes).with_context(invalid)?;
+    let header: CutoffHeader = serde_json::from_slice(&bytes).with_context(invalid)?;
     let commit = header
         .cutoff_commit
         .as_deref()
@@ -213,22 +222,13 @@ pub fn load_for_benchmark(path: &Path, model_key: Option<&str>) -> Result<Benchm
             path.display()
         )
     })?;
-    let cutoff = AdapterCutoff {
-        commit,
-        committed_at,
-    };
-    if header.schema_version != SCHEMA_VERSION {
-        return Ok(BenchmarkAdapter {
-            cutoff: Some(cutoff),
-            adapter: None,
-        });
-    }
-    let file: AdapterFile = serde_json::from_slice(&bytes).with_context(invalid)?;
-    let adapter = QueryAdapter::from_file(&file, path)?;
-    let active = (model_key == Some(file.model_key.as_str())).then_some(adapter);
+    let adapter = load_from_bytes(&bytes, path, model_key)?;
     Ok(BenchmarkAdapter {
-        cutoff: Some(cutoff),
-        adapter: active,
+        cutoff: AdapterCutoff {
+            commit,
+            committed_at,
+        },
+        adapter,
     })
 }
 
@@ -304,20 +304,29 @@ mod tests {
         assert!((transformed[[0, 1]] - 0.6).abs() < 1e-6);
         assert!((transformed[[0, 2]] - 0.8).abs() < 1e-6);
 
-        // Epoch-0 exact identity (zero weights/bias, l2_normalize: false) preserves exact bits.
+        // Epoch-0 exact identity (zero weights/bias, l2_normalize: false) short-circuits without
+        // arithmetic or renormalization, preserving both rounding-sensitive values and -0.0 bits.
+        assert!(!identity.is_identity());
         let mut exact_identity_json = zero_adapter_json("m1", 48, false);
         exact_identity_json["l2_normalize"] = json!(false);
         fs::write(&file, exact_identity_json.to_string())?;
         let exact_identity = load(&file, Some("m1"))?.unwrap();
+        assert!(exact_identity.is_identity());
         let mut half_sqrt = Array2::<f32>::zeros((1, 48));
         half_sqrt[[0, 0]] = 0.70710677;
         half_sqrt[[0, 1]] = 0.70710677;
+        half_sqrt[[0, 2]] = -0.0_f32;
+        // Normalizing zero-weight adapter alters 0.70710677 and drops the -0.0 sign bit.
+        let normalized = identity.transform(&half_sqrt)?;
+        assert_ne!(normalized[[0, 0]].to_bits(), half_sqrt[[0, 0]].to_bits());
+        assert_ne!(normalized[[0, 2]].to_bits(), half_sqrt[[0, 2]].to_bits());
+        // Exact-identity adapter preserves every bit, including -0.0 (which 0.0 + (-0.0) would flip).
         let unchanged = exact_identity.transform(&half_sqrt)?;
         for (a, b) in unchanged.iter().zip(half_sqrt.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
 
-        // l2_normalize: false skips normalization.
+        // l2_normalize: false with non-zero weights skips normalization and is not identity.
         let raw_payload = json!({
             "schema_version": 1,
             "model_key": "m1",
@@ -328,6 +337,7 @@ mod tests {
         });
         fs::write(&file, raw_payload.to_string())?;
         let raw = load(&file, Some("m1"))?.unwrap();
+        assert!(!raw.is_identity());
         assert_eq!(raw.transform(&array![[2.0, 3.0]])?, array![[4.5, 2.0]]);
         Ok(())
     }
@@ -356,10 +366,10 @@ mod tests {
             commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             committed_at: 1_700_000_000,
         };
-        assert_eq!(active.cutoff.as_ref(), Some(&expected_cutoff));
+        assert_eq!(active.cutoff, expected_cutoff);
         let mismatched = load_for_benchmark(&file, Some("other"))?;
         assert!(mismatched.adapter.is_none());
-        assert_eq!(mismatched.cutoff.as_ref(), Some(&expected_cutoff));
+        assert_eq!(mismatched.cutoff, expected_cutoff);
 
         // Unknown schema_version falls back in locate, requires cutoff in benchmark,
         // and preserves cutoff with identity fallback when cutoff is present.
@@ -380,7 +390,7 @@ mod tests {
         assert!(load(&file, Some("m1"))?.is_none());
         let future = load_for_benchmark(&file, Some("m1"))?;
         assert!(future.adapter.is_none());
-        assert_eq!(future.cutoff.as_ref(), Some(&expected_cutoff));
+        assert_eq!(future.cutoff, expected_cutoff);
 
         // Malformed JSON, wrong dimensions, zero dim, and non-finite values fail loudly.
         for bad in [

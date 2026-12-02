@@ -6,7 +6,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use super::{ChunkEmbedding, FileChunks, SemanticEncoder};
 use crate::{
     chunk::chunk_file,
-    git::{Entry, Repository, WorktreeChanges},
+    git::{Change, Entry, Repository, WorktreeChanges},
     store,
 };
 
@@ -73,6 +73,56 @@ impl SemanticCache {
         }
         drop(write);
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Update `active` for a tree transition, removing replaced/deleted blobs and loading new ones.
+    /// `reuse` may supply already-held chunk embeddings for `(path, blob_oid)` before hitting SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_changes(
+        &mut self,
+        repo: &Repository,
+        model: &str,
+        encoder: &dyn SemanticEncoder,
+        reset: bool,
+        changes: &[Change],
+        active: &mut ActiveFiles,
+        mut reuse: impl FnMut(&[u8], &str) -> Option<Arc<FileChunks>>,
+    ) -> Result<()> {
+        if reset {
+            active.clear();
+        }
+        for change in changes {
+            if let Some(old) = &change.old
+                && !change
+                    .new
+                    .as_ref()
+                    .is_some_and(|new| new.is_blob && new.path == old.path && new.oid == old.oid)
+            {
+                active.remove(&old.path);
+            }
+        }
+        let mut missing = Vec::new();
+        for entry in changes
+            .iter()
+            .filter_map(|change| change.new.as_ref())
+            .filter(|entry| entry.is_blob)
+        {
+            if active
+                .get(&entry.path)
+                .is_some_and(|(oid, _)| oid == &entry.oid)
+            {
+                continue;
+            }
+            if let Some(chunks) = reuse(&entry.path, &entry.oid) {
+                active.insert(entry.path.clone(), (entry.oid.clone(), chunks));
+            } else {
+                missing.push(entry);
+            }
+        }
+        if !missing.is_empty() {
+            self.load_committed(repo, model, encoder, missing.into_iter(), active)?;
+        }
         Ok(())
     }
 

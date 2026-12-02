@@ -109,29 +109,14 @@ impl<'a> BenchmarkRanker<'a> {
         if let index::Refresh::Applied { reset, changes } = refresh
             && let (Some(cache), Some(model)) = (&mut self.semantic_cache, self.encoder.model_key())
         {
-            let changes = changes.as_slice();
-            if reset {
-                self.active_semantic.clear();
-            }
-            for change in changes {
-                if let Some(old) = &change.old
-                    && !change.new.as_ref().is_some_and(|new| {
-                        new.is_blob && new.path == old.path && new.oid == old.oid
-                    })
-                {
-                    self.active_semantic.remove(&old.path);
-                }
-            }
-            let added = changes
-                .iter()
-                .filter_map(|c| c.new.as_ref())
-                .filter(|e| e.is_blob);
-            cache.load_committed(
+            cache.apply_changes(
                 self.repo,
                 model,
                 self.encoder,
-                added,
+                reset,
+                changes.as_slice(),
                 &mut self.active_semantic,
+                |_, _| None,
             )?;
         }
         let changes = self.touches.select(self.history, revision)?;
@@ -210,7 +195,11 @@ pub(crate) fn live(
         let mut embedding = encoder.encode_query(query)?;
         if embedding.nrows() > 0 {
             if let Some(adapter) = &adapter {
-                embedding = adapter.transform(&embedding)?;
+                if adapter.is_identity() {
+                    adapter.validate_query_dim(&embedding)?;
+                } else {
+                    embedding = adapter.transform(&embedding)?;
+                }
             }
             let mut active = ActiveFiles::new();
             let mut cache = SemanticCache::open_at(repo, root)?;
