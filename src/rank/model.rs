@@ -5,7 +5,6 @@ use std::{
     fs, io,
     io::Write,
     path::{Path, PathBuf},
-    process,
 };
 
 use anyhow::{Context, Result};
@@ -374,26 +373,10 @@ pub(crate) fn save(
         head: head.to_owned(),
         weights: SignalTable::new(weights),
     })?;
-    let directory = path.parent().context("missing model directory")?;
-    let (temporary, mut file) = (0..)
-        .find_map(|n| {
-            let name = directory.join(format!(".ranker.json.{}.{n}.tmp", process::id()));
-            match fs::File::options().write(true).create_new(true).open(&name) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
-                file => Some(file.map(|file| (name, file))),
-            }
-        })
-        .unwrap()
-        .with_context(|| format!("creating a temporary model in {}", directory.display()))?;
-    let written = file
-        .write_all(&json)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, path));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("writing {}", path.display()));
-    }
-    Ok(())
+    store::write_atomic(path, |file| {
+        file.write_all(&json)?;
+        Ok(())
+    })
 }
 
 pub(crate) fn remove(path: &Path) -> Result<()> {

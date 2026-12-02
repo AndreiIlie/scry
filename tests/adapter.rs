@@ -17,6 +17,7 @@ use scry::{
     store,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const DIM: usize = 48;
 
@@ -172,17 +173,22 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
     f.commit(2, "update")?;
     let c2 = f.git(&["rev-parse", "HEAD"], 2)?;
 
-    // Commit 3 (day 3): descriptive fix on target.rs.
-    f.write("target.rs", b"fn target() { /* v3 */ }")?;
+    // Commit 3 (day 3): descriptive fix replacing target.rs content from "target" (axis 1)
+    // to "decoy" (axis 0), so fix~1 and fix have distinct blob OIDs and chunk embeddings.
+    f.write("target.rs", b"fn decoy() { /* v3 */ }")?;
     f.commit(3, "Resolve scheduler stall")?;
     let c3 = f.git(&["rev-parse", "HEAD"], 3)?;
+    let c3_parent_target_oid = f.git(&["rev-parse", &format!("{c3}~1:target.rs")], 3)?;
+    let c3_fix_target_oid = f.git(&["rev-parse", &format!("{c3}:target.rs")], 3)?;
+    assert_ne!(c3_parent_target_oid, c3_fix_target_oid);
 
     // Commit 4 (day 4): descriptive fix on cold.rs.
     f.write("cold.rs", b"fn cold() { /* v4 */ }")?;
     f.commit(4, "Fix cold path timeout")?;
     let c4 = f.git(&["rev-parse", "HEAD"], 4)?;
 
-    // Imported issue #1 has pre-fix text on day 1, but fix_commit link only appears on day 5!
+    // Imported issue #1 has pre-fix text on day 1, and a fix_commit link recorded
+    // half a second after c3 (day 3 00:00:00.500Z), which must be excluded by --until c3.
     let history = f.home.join("history.jsonl");
     fs::write(
         &history,
@@ -197,7 +203,7 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
             json!({
                 "kind": "issue",
                 "id": "#1",
-                "text_at": "2001-01-05T00:00:00Z",
+                "text_at": "2001-01-03T00:00:00.500Z",
                 "title": "Early target failure",
                 "fix_commit": c2,
             })
@@ -244,6 +250,10 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
     assert_eq!(manifest["model_key"], "lateon-48-fixture");
     assert_eq!(manifest["dim"], DIM);
     assert_eq!(manifest["cutoff_commit"], c4);
+    assert_eq!(
+        manifest["vectors_sha256"],
+        format!("{:x}", Sha256::digest(&vectors))
+    );
 
     let files = manifest["files"].as_array().unwrap();
     let cases = manifest["cases"].as_array().unwrap();
@@ -255,6 +265,25 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
         cases[0]["committed_at"].as_i64().unwrap() < cases[1]["committed_at"].as_i64().unwrap()
     );
 
+    // Verify c3's positive file came strictly from c3~1 (blob OID and axis-1 chunk vector, not c3).
+    let pos_ids = cases[0]["positives"].as_array().unwrap();
+    assert_eq!(pos_ids.len(), 1);
+    let pos_entry = &files[pos_ids[0].as_u64().unwrap() as usize];
+    assert_eq!(pos_entry["path"], "target.rs");
+    assert_eq!(pos_entry["blob_oid"], c3_parent_target_oid);
+    let pos_chunk = &pos_entry["chunks"][0];
+    let p_off = pos_chunk["offset"].as_u64().unwrap() as usize;
+    let p_rows = pos_chunk["rows"].as_u64().unwrap() as usize;
+    let p_bits: Vec<u16> = vectors[p_off..p_off + p_rows * DIM * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    assert_eq!(f16::from_bits(p_bits[0]).to_f32(), 0.0);
+    assert_eq!(f16::from_bits(p_bits[1]).to_f32(), 1.0);
+
     // Verify no untracked or dirty blob leaked and unchanged decoy/warm blobs were deduplicated.
     let mut path_counts: BTreeMap<String, usize> = BTreeMap::new();
     for entry in files {
@@ -265,20 +294,30 @@ fn export_adapter_writes_chronological_fix_minus_one_datasets_and_enforces_until
     assert_eq!(path_counts["decoy.rs"], 1);
     assert_eq!(path_counts["warm.rs"], 1);
 
-    // Top-2 hard negatives for both cases must be decoy.rs (MaxSim 1.0) then warm.rs (MaxSim 0.8).
-    for case in cases {
-        let neg_paths: Vec<&str> = case["negatives"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|id| {
-                files[id.as_u64().unwrap() as usize]["path"]
-                    .as_str()
-                    .unwrap()
-            })
-            .collect();
-        assert_eq!(neg_paths, ["decoy.rs", "warm.rs"]);
-    }
+    // Top-2 hard negatives for c3 are decoy.rs (1.0) and warm.rs (0.8);
+    // for c4 target.rs was changed to "decoy" in c3 (c4~1), so decoy.rs and target.rs tie at 1.0.
+    let c3_neg_paths: Vec<&str> = cases[0]["negatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            files[id.as_u64().unwrap() as usize]["path"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(c3_neg_paths, ["decoy.rs", "warm.rs"]);
+    let c4_neg_paths: Vec<&str> = cases[1]["negatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            files[id.as_u64().unwrap() as usize]["path"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(c4_neg_paths, ["decoy.rs", "target.rs"]);
 
     // Verify binary f32 query + f16 chunk round-trip matches exact maxsim_chunk.
     let q_slice = &cases[0]["query"];
@@ -460,10 +499,83 @@ fn benchmark_adapter_enforces_cutoff_reachability_and_compares_holdout_metrics()
         .to_string();
     assert!(err.contains("cutoff_commit"), "{err}");
 
+    // Unknown schema_version without cutoff is refused, while with cutoff it falls back to identity.
+    let unknown_no_cutoff = f.home.join("unknown-no-cutoff.json");
+    fs::write(&unknown_no_cutoff, r#"{"schema_version": 2}"#)?;
+    assert!(
+        f.benchmark_output_with_adapter(&f.repo, &enc, Some(&unknown_no_cutoff))
+            .is_err()
+    );
+    let unknown_with_cutoff = f.home.join("unknown-with-cutoff.json");
+    fs::write(
+        &unknown_with_cutoff,
+        json!({
+            "schema_version": 2,
+            "cutoff_commit": cutoff_commit,
+            "cutoff_committed_at": cutoff_time,
+        })
+        .to_string(),
+    )?;
+    let unknown_report =
+        f.benchmark_output_with_adapter(&f.repo, &enc, Some(&unknown_with_cutoff))?;
+    assert_eq!(field(&unknown_report, "Adapter cases"), "1");
+    assert_eq!(field(&unknown_report, "Adapter baseline MRR"), "0.500000");
+    assert_eq!(field(&unknown_report, "Adapter MRR"), "0.500000");
+
     // Non-existent --adapter path fails loudly.
     assert!(
         f.benchmark_output_with_adapter(&f.repo, &enc, Some(&f.home.join("missing.json")))
             .is_err()
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn export_manifest_preserves_distinct_non_utf8_paths() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let f = Fixture::new()?;
+    let path_a = f.repo.join(OsStr::from_bytes(b"x\xfe.rs"));
+    let path_b = f.repo.join(OsStr::from_bytes(b"x\xff.rs"));
+    fs::write(&path_a, b"fn target() {}")?;
+    fs::write(&path_b, b"fn target() {}")?;
+    f.commit(1, "initial")?;
+
+    fs::write(&path_a, b"fn target() { /* changed */ }")?;
+    f.commit(2, "Fix non-utf8 module")?;
+
+    let enc = Axis48Encoder::default();
+    let repo = Repository::open(&f.repo)?;
+    let out_dir = f.home.join("export-non-utf8");
+    scry::run_export_adapter(
+        &repo,
+        &f.data_root(),
+        &enc,
+        &out_dir,
+        10,
+        4,
+        None,
+        Vec::new(),
+    )?;
+
+    let manifest: Value = serde_json::from_slice(&fs::read(out_dir.join("manifest.json"))?)?;
+    let files = manifest["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["path"], files[1]["path"]);
+    assert_ne!(files[0]["path_bytes"], files[1]["path_bytes"]);
+    let raw_paths: Vec<Vec<u8>> = files
+        .iter()
+        .map(|entry| {
+            entry["path_bytes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b.as_u64().unwrap() as u8)
+                .collect()
+        })
+        .collect();
+    assert!(raw_paths.contains(&b"x\xfe.rs".to_vec()));
+    assert!(raw_paths.contains(&b"x\xff.rs".to_vec()));
     Ok(())
 }

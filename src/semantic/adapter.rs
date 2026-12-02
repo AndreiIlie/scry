@@ -51,6 +51,7 @@ pub struct AdapterCutoff {
 pub struct QueryAdapter {
     dim: usize,
     l2_normalize: bool,
+    is_identity: bool,
     weight: Array2<f32>,
     bias: Array1<f32>,
 }
@@ -102,9 +103,13 @@ impl QueryAdapter {
         let weight = Array2::from_shape_vec((file.dim, file.dim), flat)
             .with_context(|| format!("invalid adapter {}", path.display()))?;
         let bias = Array1::from_vec(file.bias.clone());
+        let is_identity = !file.l2_normalize
+            && weight.iter().all(|&v| v == 0.0)
+            && bias.iter().all(|&v| v == 0.0);
         Ok(Self {
             dim: file.dim,
             l2_normalize: file.l2_normalize,
+            is_identity,
             weight,
             bias,
         })
@@ -122,7 +127,7 @@ impl QueryAdapter {
             self.dim,
             query.ncols()
         );
-        if query.nrows() == 0 {
+        if query.nrows() == 0 || self.is_identity {
             return Ok(query.clone());
         }
         let mut out = query.dot(&self.weight.t());
@@ -175,18 +180,22 @@ pub fn load(path: &Path, model_key: Option<&str>) -> Result<Option<QueryAdapter>
 }
 
 /// Load an explicit adapter for `scry benchmark --adapter <PATH>`.
-/// Requires readable file and cutoff metadata on schema v1; falls back to identity on
-/// unknown schema version or `model_key` mismatch.
+/// Requires a readable file and cutoff metadata for every schema version; falls back to
+/// identity on unknown schema version or `model_key` mismatch while preserving the cutoff.
 pub fn load_for_benchmark(path: &Path, model_key: Option<&str>) -> Result<BenchmarkAdapter> {
+    #[derive(Deserialize)]
+    struct BenchmarkHeader {
+        schema_version: u64,
+        #[serde(default)]
+        cutoff_commit: Option<String>,
+        #[serde(default)]
+        cutoff_committed_at: Option<i64>,
+    }
+
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let Some(file) = parse_adapter_file(&bytes, path)? else {
-        return Ok(BenchmarkAdapter {
-            cutoff: None,
-            adapter: None,
-        });
-    };
-    let adapter = QueryAdapter::from_file(&file, path)?;
-    let commit = file
+    let invalid = || format!("invalid adapter {}", path.display());
+    let header: BenchmarkHeader = serde_json::from_slice(&bytes).with_context(invalid)?;
+    let commit = header
         .cutoff_commit
         .as_deref()
         .map(str::trim)
@@ -198,18 +207,27 @@ pub fn load_for_benchmark(path: &Path, model_key: Option<&str>) -> Result<Benchm
             )
         })?
         .to_owned();
-    let committed_at = file.cutoff_committed_at.with_context(|| {
+    let committed_at = header.cutoff_committed_at.with_context(|| {
         format!(
             "adapter {} is missing cutoff_committed_at required for benchmark evaluation",
             path.display()
         )
     })?;
+    let cutoff = AdapterCutoff {
+        commit,
+        committed_at,
+    };
+    if header.schema_version != SCHEMA_VERSION {
+        return Ok(BenchmarkAdapter {
+            cutoff: Some(cutoff),
+            adapter: None,
+        });
+    }
+    let file: AdapterFile = serde_json::from_slice(&bytes).with_context(invalid)?;
+    let adapter = QueryAdapter::from_file(&file, path)?;
     let active = (model_key == Some(file.model_key.as_str())).then_some(adapter);
     Ok(BenchmarkAdapter {
-        cutoff: Some(AdapterCutoff {
-            commit,
-            committed_at,
-        }),
+        cutoff: Some(cutoff),
         adapter: active,
     })
 }
@@ -286,6 +304,19 @@ mod tests {
         assert!((transformed[[0, 1]] - 0.6).abs() < 1e-6);
         assert!((transformed[[0, 2]] - 0.8).abs() < 1e-6);
 
+        // Epoch-0 exact identity (zero weights/bias, l2_normalize: false) preserves exact bits.
+        let mut exact_identity_json = zero_adapter_json("m1", 48, false);
+        exact_identity_json["l2_normalize"] = json!(false);
+        fs::write(&file, exact_identity_json.to_string())?;
+        let exact_identity = load(&file, Some("m1"))?.unwrap();
+        let mut half_sqrt = Array2::<f32>::zeros((1, 48));
+        half_sqrt[[0, 0]] = 0.70710677;
+        half_sqrt[[0, 1]] = 0.70710677;
+        let unchanged = exact_identity.transform(&half_sqrt)?;
+        for (a, b) in unchanged.iter().zip(half_sqrt.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
         // l2_normalize: false skips normalization.
         let raw_payload = json!({
             "schema_version": 1,
@@ -321,23 +352,35 @@ mod tests {
         fs::write(&file, zero_adapter_json("m1", 4, true).to_string())?;
         let active = load_for_benchmark(&file, Some("m1"))?;
         assert!(active.adapter.is_some());
-        assert_eq!(
-            active.cutoff,
-            Some(AdapterCutoff {
-                commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-                committed_at: 1_700_000_000,
-            })
-        );
+        let expected_cutoff = AdapterCutoff {
+            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            committed_at: 1_700_000_000,
+        };
+        assert_eq!(active.cutoff.as_ref(), Some(&expected_cutoff));
         let mismatched = load_for_benchmark(&file, Some("other"))?;
         assert!(mismatched.adapter.is_none());
-        assert!(mismatched.cutoff.is_some());
+        assert_eq!(mismatched.cutoff.as_ref(), Some(&expected_cutoff));
 
-        // Unknown schema_version falls back cleanly to identity in both loaders.
+        // Unknown schema_version falls back in locate, requires cutoff in benchmark,
+        // and preserves cutoff with identity fallback when cutoff is present.
         fs::write(&file, r#"{"schema_version": 2, "future": true}"#)?;
+        assert!(load(&file, Some("m1"))?.is_none());
+        assert!(load_for_benchmark(&file, Some("m1")).is_err());
+
+        fs::write(
+            &file,
+            json!({
+                "schema_version": 2,
+                "cutoff_commit": expected_cutoff.commit,
+                "cutoff_committed_at": expected_cutoff.committed_at,
+                "future": true,
+            })
+            .to_string(),
+        )?;
         assert!(load(&file, Some("m1"))?.is_none());
         let future = load_for_benchmark(&file, Some("m1"))?;
         assert!(future.adapter.is_none());
-        assert!(future.cutoff.is_none());
+        assert_eq!(future.cutoff.as_ref(), Some(&expected_cutoff));
 
         // Malformed JSON, wrong dimensions, zero dim, and non-finite values fail loudly.
         for bad in [
@@ -367,6 +410,59 @@ mod tests {
             fs::write(&file, bad)?;
             assert!(load(&file, Some("m1")).is_err());
             assert!(load_for_benchmark(&file, Some("m1")).is_err());
+        }
+
+        // Non-finite weights and bias (overflowed f32 in JSON and direct NaN/Inf) are rejected.
+        for (label, weight, bias) in [
+            ("weight +inf", "[[1e39, 0.0], [0.0, 0.0]]", "[0.0, 0.0]"),
+            ("weight -inf", "[[-1e39, 0.0], [0.0, 0.0]]", "[0.0, 0.0]"),
+            ("bias +inf", "[[0.0, 0.0], [0.0, 0.0]]", "[1e39, 0.0]"),
+            ("bias -inf", "[[0.0, 0.0], [0.0, 0.0]]", "[0.0, -1e39]"),
+        ] {
+            let raw_json = format!(
+                r#"{{"schema_version":1,"model_key":"m1","dim":2,"weight":{weight},"bias":{bias},"cutoff_commit":"{}","cutoff_committed_at":1}}"#,
+                expected_cutoff.commit
+            );
+            fs::write(&file, raw_json)?;
+            let err = load(&file, Some("m1")).unwrap_err().to_string();
+            assert!(err.contains("non-finite"), "{label}: {err}");
+            let bench_err = load_for_benchmark(&file, Some("m1"))
+                .unwrap_err()
+                .to_string();
+            assert!(bench_err.contains("non-finite"), "{label}: {bench_err}");
+        }
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bad_weight = AdapterFile {
+                schema_version: 1,
+                model_key: "m1".to_owned(),
+                dim: 2,
+                l2_normalize: true,
+                weight: vec![vec![bad_val, 0.0], vec![0.0, 0.0]],
+                bias: vec![0.0, 0.0],
+                cutoff_commit: None,
+                cutoff_committed_at: None,
+                train_cases: None,
+                val_cases: None,
+                best_epoch: None,
+                best_val_loss: None,
+            };
+            assert!(
+                QueryAdapter::from_file(&bad_weight, &file)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-finite")
+            );
+            let bad_bias = AdapterFile {
+                weight: vec![vec![0.0, 0.0], vec![0.0, 0.0]],
+                bias: vec![0.0, bad_val],
+                ..bad_weight
+            };
+            assert!(
+                QueryAdapter::from_file(&bad_bias, &file)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-finite")
+            );
         }
         Ok(())
     }

@@ -11,6 +11,7 @@ atomically.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -84,11 +85,27 @@ def load_dataset(dataset_dir: Path) -> AdapterDataset:
     if dim <= 0:
         raise ValueError(f"invalid embedding dimension in manifest: {dim}")
 
-    vectors_path = dataset_dir / manifest["vectors_file"]
+    vectors_name = str(manifest["vectors_file"])
+    if Path(vectors_name).name != vectors_name:
+        raise ValueError(f"invalid vectors_file in manifest: {vectors_name!r}")
+
+    vectors_path = dataset_dir / vectors_name
     if not vectors_path.is_file():
         raise FileNotFoundError(f"missing vector binary file: {vectors_path}")
 
-    raw = bytearray(vectors_path.read_bytes())
+    expected_sha256 = manifest.get("vectors_sha256")
+    if not isinstance(expected_sha256, str) or not expected_sha256:
+        raise ValueError("manifest is missing vectors_sha256 integrity digest")
+
+    raw_bytes = vectors_path.read_bytes()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha256 != expected_sha256:
+        raise ValueError(
+            f"{vectors_path} SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256}); "
+            "re-run `scry export-adapter` to write a consistent dataset"
+        )
+
+    raw = bytearray(raw_bytes)
     raw_len = len(raw)
 
     def read_matrix(offset: int, rows: int, dtype: torch.dtype, itemsize: int) -> torch.Tensor:
@@ -195,20 +212,21 @@ def score_candidate_files(
     return torch.stack(file_scores)
 
 
-def case_loss_and_mrr(
+def case_loss(
     adapter: QueryAdapter,
     case: CaseRecord,
     files: list[list[torch.Tensor]],
     temperature: float,
     device: torch.device,
-) -> tuple[torch.Tensor, float]:
-    """Multi-positive InfoNCE loss and candidate-pool MRR for one fix~1 case."""
+    apply_adapter: bool = True,
+) -> torch.Tensor:
+    """Multi-positive InfoNCE loss for one fix~1 case."""
     query = case.query.to(device=device, dtype=torch.float32)
-    adapted_query = adapter(query)
+    scored_query = adapter(query) if apply_adapter else query
     candidate_files = [files[i] for i in case.positives] + [
         files[i] for i in case.negatives
     ]
-    scores = score_candidate_files(adapted_query, candidate_files)
+    scores = score_candidate_files(scored_query, candidate_files)
 
     num_pos = len(case.positives)
     pos_scores = scores[:num_pos]
@@ -221,14 +239,7 @@ def case_loss_and_mrr(
     expanded_neg = neg_logits.unsqueeze(0).expand(num_pos, -1)
     logits = torch.cat([pos_logits.unsqueeze(1), expanded_neg], dim=1)
     targets = torch.zeros(num_pos, dtype=torch.long, device=device)
-    loss = F.cross_entropy(logits, targets)
-
-    with torch.no_grad():
-        best_pos = pos_scores.max().item()
-        ahead_or_tied = int((neg_scores >= best_pos).sum().item())
-        mrr = 1.0 / (ahead_or_tied + 1)
-
-    return loss, mrr
+    return F.cross_entropy(logits, targets)
 
 
 @torch.no_grad()
@@ -238,16 +249,21 @@ def evaluate_cases(
     files: list[list[torch.Tensor]],
     temperature: float,
     device: torch.device,
-) -> tuple[float, float]:
+    apply_adapter: bool = True,
+) -> float:
     adapter.eval()
     total_loss = 0.0
-    total_mrr = 0.0
     for case in cases:
-        loss, mrr = case_loss_and_mrr(adapter, case, files, temperature, device)
+        loss = case_loss(
+            adapter,
+            case,
+            files,
+            temperature,
+            device,
+            apply_adapter=apply_adapter,
+        )
         total_loss += float(loss.item())
-        total_mrr += mrr
-    count = len(cases)
-    return total_loss / count, total_mrr / count
+    return total_loss / len(cases)
 
 
 def copy_state_dict(module: nn.Module) -> dict[str, torch.Tensor]:
@@ -319,7 +335,8 @@ def build_adapter_payload(
         "schema_version": ADAPTER_SCHEMA_VERSION,
         "model_key": dataset.model_key,
         "dim": dataset.dim,
-        "l2_normalize": True,
+        # Keep epoch 0 exact bit-for-bit identity without renormalizing frozen query rows.
+        "l2_normalize": best_epoch > 0,
         "weight": weight,
         "bias": bias,
         "cutoff_commit": dataset.cutoff_commit,
@@ -438,12 +455,16 @@ def main(argv: list[str] | None = None) -> int:
         adapter.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
 
-    # Evaluate epoch 0 (exact identity) first so early stopping never regresses below identity.
-    baseline_val_loss, baseline_val_mrr = evaluate_cases(
-        adapter, val_cases, dataset.files, args.temperature, device
+    # Evaluate epoch 0 using exact raw frozen queries so early stopping never regresses below identity.
+    baseline_val_loss = evaluate_cases(
+        adapter,
+        val_cases,
+        dataset.files,
+        args.temperature,
+        device,
+        apply_adapter=False,
     )
     best_val_loss = baseline_val_loss
-    best_val_mrr = baseline_val_mrr
     best_epoch = 0
     best_state = copy_state_dict(adapter)
     stale_epochs = 0
@@ -452,9 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         f"Device: {device} | dim: {dataset.dim} | "
         f"train: {len(train_cases)} | val: {len(val_cases)}"
     )
-    print(
-        f"Epoch 000 (identity): val_loss={baseline_val_loss:.6f} val_mrr={baseline_val_mrr:.4f}"
-    )
+    print(f"Epoch 000 (identity): val_loss={baseline_val_loss:.6f}")
 
     generator = torch.Generator()
     generator.manual_seed(args.seed)
@@ -463,32 +482,27 @@ def main(argv: list[str] | None = None) -> int:
         adapter.train()
         order = torch.randperm(len(train_cases), generator=generator).tolist()
         train_loss_sum = 0.0
-        train_mrr_sum = 0.0
 
         for start in range(0, len(order), args.batch_size):
             batch_indices = order[start : start + args.batch_size]
             batch_len = len(batch_indices)
             optimizer.zero_grad(set_to_none=True)
             for idx in batch_indices:
-                loss, mrr = case_loss_and_mrr(
+                loss = case_loss(
                     adapter, train_cases[idx], dataset.files, args.temperature, device
                 )
                 (loss / batch_len).backward()
                 train_loss_sum += float(loss.item())
-                train_mrr_sum += mrr
-            nn.utils.clip_grad_norm_(adapter.parameters(), max_norm=1.0)
             optimizer.step()
 
         train_loss = train_loss_sum / len(train_cases)
-        train_mrr = train_mrr_sum / len(train_cases)
-        val_loss, val_mrr = evaluate_cases(
+        val_loss = evaluate_cases(
             adapter, val_cases, dataset.files, args.temperature, device
         )
 
-        improved = val_loss < best_val_loss - 1e-6
+        improved = val_loss < best_val_loss
         if improved:
             best_val_loss = val_loss
-            best_val_mrr = val_mrr
             best_epoch = epoch
             best_state = copy_state_dict(adapter)
             stale_epochs = 0
@@ -497,8 +511,7 @@ def main(argv: list[str] | None = None) -> int:
 
         marker = " *" if improved else ""
         print(
-            f"Epoch {epoch:03d}: train_loss={train_loss:.6f} train_mrr={train_mrr:.4f} "
-            f"val_loss={val_loss:.6f} val_mrr={val_mrr:.4f}{marker}"
+            f"Epoch {epoch:03d}: train_loss={train_loss:.6f} val_loss={val_loss:.6f}{marker}"
         )
 
         if stale_epochs >= args.patience:
@@ -517,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
     write_adapter_atomic(args.output, payload)
     print(
         f"Saved adapter (best epoch {best_epoch}, val_loss {baseline_val_loss:.6f} -> "
-        f"{best_val_loss:.6f}, val_mrr {baseline_val_mrr:.4f} -> {best_val_mrr:.4f}) to {args.output}"
+        f"{best_val_loss:.6f}) to {args.output}"
     )
     return 0
 

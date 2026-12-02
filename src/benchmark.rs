@@ -228,12 +228,11 @@ pub(crate) struct Case<'a> {
     pub first: bool,
     pub scores: Scores,
     pub query_embedding: Option<Array2<f32>>,
-    pub semantic_matches: Vec<(Vec<u8>, f64)>,
     pub changes: &'a [Change],
 }
 
 /// Reachable commits in committer-time order, with ties by hash.
-fn chronological(history: &Connection, head: &str) -> Result<Vec<Commit>> {
+pub(crate) fn chronological(history: &Connection, head: &str) -> Result<Vec<Commit>> {
     let mut commits = store::reachable(history, head)?;
     commits.sort_unstable_by(|a, b| {
         a.committed_at
@@ -243,12 +242,62 @@ fn chronological(history: &Connection, head: &str) -> Result<Vec<Commit>> {
     Ok(commits)
 }
 
+pub(crate) struct EligibleCommit<'a> {
+    pub parent: &'a str,
+    pub queries: Vec<(Option<usize>, &'a str)>,
+    pub changes: Option<Vec<Change>>,
+}
+
+/// Check whether `commit` supplies imported or fallback Git-message queries, recording any skip.
+pub(crate) fn eligible_commit<'a>(
+    repo: &Repository,
+    touched_paths: &mut rusqlite::Statement<'_>,
+    imports: &'a history::ImportedCases,
+    commit: &'a Commit,
+    newest_first: bool,
+    skips: &mut Skips,
+) -> Result<Option<EligibleCommit<'a>>> {
+    let imported = imports.by_fix.get(&commit.hash);
+    let Some(parent) = commit.parents.first() else {
+        skips.add("no first parent", imported.map_or(1, Vec::len));
+        return Ok(None);
+    };
+    let mut changes = None;
+    let mut queries: Vec<(Option<usize>, &'a str)> = if let Some(texts) = imported {
+        let records = imports.records[&commit.hash].iter().map(|&r| Some(r));
+        records.zip(texts.iter().map(String::as_str)).collect()
+    } else {
+        if commit.parents.len() > 1 {
+            skips.add("merge commit", 1);
+            return Ok(None);
+        }
+        if !substantive(&repo.message_without_trailers(commit)?) {
+            skips.add("trivial commit message", 1);
+            return Ok(None);
+        }
+        let touched: i64 = touched_paths.query_row([&commit.hash], |row| row.get(0))?;
+        let Some(delta) =
+            repo.limited_changes(parent, &commit.hash, touched.try_into()?, MAX_GIT_FILES)?
+        else {
+            skips.add("more than 30 changed files", 1);
+            return Ok(None);
+        };
+        changes = Some(delta);
+        vec![(None, commit.message.as_str())]
+    };
+    if newest_first {
+        queries.reverse();
+    }
+    Ok(Some(EligibleCommit {
+        parent: parent.as_str(),
+        queries,
+        changes,
+    }))
+}
+
 /// Rank each eligible fix's queries at its first parent, oldest first unless
 /// newest_first, which also reverses the imported queries within a fix.
-/// When `enforce_cutoff` is true, imported links ignore snapshots recorded after
-/// the newest reachable commit's committer time. Returns `(skips, max_committed_at)`.
 /// The visitor can stop the walk before any older commit is read.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_cases(
     repo: &Repository,
     history: &Connection,
@@ -256,21 +305,11 @@ pub(crate) fn visit_cases(
     semantic_cache: Option<SemanticCache>,
     encoder: &dyn SemanticEncoder,
     newest_first: bool,
-    enforce_cutoff: bool,
     mut visit: impl FnMut(&BenchmarkRanker, &FixLinks, Case, &mut Skips) -> Result<ControlFlow<()>>,
-) -> Result<(Skips, i64)> {
+) -> Result<Skips> {
     let commits = chronological(history, head)?;
-    let max_committed_at = commits
-        .iter()
-        .map(|commit| commit.committed_at)
-        .max()
-        .unwrap_or(0);
     let links = FixLinks::new(history, &commits)?;
-    let imports = if enforce_cutoff {
-        links.resolve_before(max_committed_at.saturating_add(1))?
-    } else {
-        links.resolve()?
-    };
+    let imports = links.resolve()?;
     let mut skips = Skips::default();
     skips.add("missing fix link", imports.missing_link);
     skips.add("ambiguous fix link", imports.ambiguous_link);
@@ -287,37 +326,21 @@ pub(crate) fn visit_cases(
             step
         };
         let commit = &commits[index];
-        let imported = imports.by_fix.get(&commit.hash);
-        let Some(parent) = commit.parents.first() else {
-            skips.add("no first parent", imported.map_or(1, Vec::len));
+        let Some(EligibleCommit {
+            parent,
+            queries,
+            mut changes,
+        }) = eligible_commit(
+            repo,
+            &mut touched_paths,
+            &imports,
+            commit,
+            newest_first,
+            &mut skips,
+        )?
+        else {
             continue;
         };
-        let mut changes = None;
-        let mut queries: Vec<(Option<usize>, &str)> = if let Some(texts) = imported {
-            let records = imports.records[&commit.hash].iter().map(|&r| Some(r));
-            records.zip(texts.iter().map(String::as_str)).collect()
-        } else {
-            if commit.parents.len() > 1 {
-                skips.add("merge commit", 1);
-                continue;
-            }
-            if !substantive(&repo.message_without_trailers(commit)?) {
-                skips.add("trivial commit message", 1);
-                continue;
-            }
-            let touched: i64 = touched_paths.query_row([&commit.hash], |row| row.get(0))?;
-            let Some(delta) =
-                repo.limited_changes(parent, &commit.hash, touched.try_into()?, MAX_GIT_FILES)?
-            else {
-                skips.add("more than 30 changed files", 1);
-                continue;
-            };
-            changes = Some(delta);
-            vec![(None, commit.message.as_str())]
-        };
-        if newest_first {
-            queries.reverse();
-        }
         for (n, (record, query)) in queries.into_iter().enumerate() {
             let prior_delta =
                 previous
@@ -334,16 +357,15 @@ pub(crate) fn visit_cases(
                 first: n == 0,
                 scores: outcome.scores,
                 query_embedding: outcome.query_embedding,
-                semantic_matches: outcome.semantic_matches,
                 changes: delta,
             };
             if visit(&ranker, &links, case, &mut skips)?.is_break() {
-                return Ok((skips, max_committed_at));
+                return Ok(skips);
             }
         }
-        previous = changes.map(|delta| (parent.as_str(), commit.hash.as_str(), delta));
+        previous = changes.map(|delta| (parent, commit.hash.as_str(), delta));
     }
-    Ok((skips, max_committed_at))
+    Ok(skips)
 }
 
 struct PastCase {
@@ -454,13 +476,12 @@ pub(crate) fn evaluate(
         ..Report::default()
     };
     let mut walk = WalkForward::default();
-    let (skips, _) = visit_cases(
+    let skips = visit_cases(
         repo,
         &history,
         head,
         semantic_cache,
         encoder,
-        false,
         false,
         |ranker, links, case, skips| {
             if case.first {

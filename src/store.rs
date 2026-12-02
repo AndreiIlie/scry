@@ -1,8 +1,8 @@
 use std::{
     collections::HashSet,
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
-    thread,
+    process, thread,
     time::{Duration, Instant},
 };
 
@@ -30,6 +30,40 @@ pub fn repo_data_dir(repo: &Repository, data: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&directory)
         .with_context(|| format!("creating database directory {}", directory.display()))?;
     Ok(directory)
+}
+
+/// Write a file through a unique sibling temporary file, fsync, and atomic rename.
+pub(crate) fn write_atomic(
+    path: &Path,
+    write_fn: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    let directory = path.parent().context("missing parent directory")?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let (temporary, mut file) = (0..)
+        .find_map(|n| {
+            let candidate = directory.join(format!(".{name}.{}.{n}.tmp", process::id()));
+            match fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                file => Some(file.map(|file| (candidate, file))),
+            }
+        })
+        .unwrap()
+        .with_context(|| format!("creating a temporary file in {}", directory.display()))?;
+    let result = write_fn(&mut file)
+        .and_then(|()| file.sync_all().map_err(Into::into))
+        .and_then(|()| fs::rename(&temporary, path).map_err(Into::into));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn open_at(repo: &Repository, data: &Path) -> Result<Connection> {
