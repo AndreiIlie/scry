@@ -33,6 +33,10 @@ fi
 tar -xzf "$tmp/$archive" -C "$tmp"
 
 mkdir -p "$dir"
+if [ -d "$dir/scry" ]; then
+	echo "scry: $dir/scry is a folder; remove it or set SCRY_INSTALL_DIR." >&2
+	exit 1
+fi
 cp "$tmp/scry-$target/scry" "$dir/.scry.$$"
 chmod 755 "$dir/.scry.$$"
 mv -f "$dir/.scry.$$" "$dir/scry"

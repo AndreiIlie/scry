@@ -66,18 +66,20 @@ pub(crate) fn start(repo: &Repository, data: &Path) -> Result<Option<Warmup>> {
 }
 
 impl Warmup {
-    /// Continue in a new `scry init` process that holds this lock as its standard input,
-    /// so no lookup can miss the warm-up while it starts. Returns the process's log.
-    pub(crate) fn detach(self, repo: &Repository, data: &Path) -> Result<PathBuf> {
+    /// Continue at `head` in a new `scry init` process that holds this lock as its standard
+    /// input, so no lookup can miss the warm-up while it starts. Returns the process's log.
+    pub(crate) fn detach(self, repo: &Repository, data: &Path, head: &str) -> Result<PathBuf> {
         let log_path = store::repo_data_dir(repo, data)?.join("warmup.log");
         let log =
             File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
         let mut command = Command::new(env::current_exe().context("finding the scry executable")?);
+        // A repository found from the environment is found again from the same one.
+        if repo.opened_by_path() {
+            command.arg("--repo").arg(repo.root());
+        }
         command
-            .arg("--repo")
-            .arg(repo.root())
             .arg("init")
-            .arg(format!("--{BACKGROUND_CHILD_FLAG}"))
+            .arg(format!("--{BACKGROUND_CHILD_FLAG}={head}"))
             .stdin(Stdio::from(self.0))
             .stdout(log.try_clone()?)
             .stderr(log);

@@ -151,6 +151,11 @@ impl Repository {
         &self.common_dir
     }
 
+    /// Whether `open` found it from a path, ignoring Git's repository environment.
+    pub(crate) fn opened_by_path(&self) -> bool {
+        !self.git.clear_env.is_empty()
+    }
+
     /// The working tree's top-level folder.
     pub fn root(&self) -> &Path {
         &self.git.root

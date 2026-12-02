@@ -8,11 +8,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use ndarray::Array2;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Savepoint, TransactionBehavior, params};
 
 use crate::{
     chunk::{SourceSpan, winning_span},
-    git::{Entry, Repository, TreeDelta},
+    git::{Entry, Repository, TreeDelta, WorktreeChanges},
     history::FixLinks,
     index,
     semantic::{
@@ -149,7 +149,9 @@ impl<'a> BenchmarkRanker<'a> {
 
 /// Hold the same snapshot through refresh and scoring, including when a
 /// different worktree shares this database. Only the committed refresh persists.
-/// A compatible trained model replaces the equal-weight score.
+/// With `saved`, a compatible trained model replaces the equal-weight score and a
+/// compatible query adapter transforms the query.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn live(
     repo: &Repository,
     db: &mut Connection,
@@ -157,35 +159,32 @@ pub(crate) fn live(
     query: &str,
     root: &Path,
     encoder: &dyn SemanticEncoder,
+    saved: bool,
     include_spans: bool,
 ) -> Result<Vec<RankedPath>> {
-    let weights = model::load(&model::path(repo, root)?, encoder.model_key())?;
-    let adapter = adapter::load(&adapter::path(repo, root)?, encoder.model_key())?;
-    let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    history::refresh_live(&tx, head)?;
-    index::create_schema(&tx)?;
+    let (weights, adapter) = if saved {
+        (
+            model::load(&model::path(repo, root)?, encoder.model_key())?,
+            adapter::load(&adapter::path(repo, root)?, encoder.model_key())?,
+        )
+    } else {
+        (None, None)
+    };
     let changes = repo.worktree_changes(head)?;
-    let mut files = tx.savepoint()?;
-    let incomplete = matches!(
-        index::refresh(&files, repo, head, None, Some(&changes))?,
-        index::Refresh::Incomplete
-    );
-    let mut overlay = files.savepoint()?;
-    index::overlay(&overlay, &changes)?;
-    let mut scores = lexical_scores(&overlay, query, HistoryScope::Live(head))?;
     let model = encoder.model_key().filter(|_| !query.trim().is_empty());
-    // Overlay rows have a NULL blob; deleted and sparse omitted paths have no row.
-    let mut committed = Vec::new();
-    if model.is_some() {
-        committed = committed_files(&overlay)?;
-    }
-    overlay.rollback()?;
-    overlay.commit()?; // RELEASE the rolled-back savepoint.
-    if incomplete {
-        files.rollback()?;
-    }
-    files.commit()?;
-    tx.commit()?;
+    let (mut scores, committed) = refreshed(repo, db, head, &changes, |files| {
+        let mut overlay = files.savepoint()?;
+        index::overlay(&overlay, &changes)?;
+        let scores = lexical_scores(&overlay, query, HistoryScope::Live(head))?;
+        // Overlay rows have a NULL blob; deleted and sparse omitted paths have no row.
+        let mut committed = Vec::new();
+        if model.is_some() {
+            committed = committed_files(&overlay)?;
+        }
+        overlay.rollback()?;
+        overlay.commit()?; // RELEASE the rolled-back savepoint.
+        Ok((scores, committed))
+    })?;
     let mut winners = BTreeMap::new();
     if let Some(model) = model {
         let embedding = encoder.encode_query(query)?;
@@ -247,22 +246,35 @@ pub(crate) fn live(
 /// Refresh HEAD's history-match and file index as a lookup does, in one
 /// transaction, and list the committed files a semantic lookup reads.
 pub(crate) fn index_head(repo: &Repository, db: &mut Connection, head: &str) -> Result<Vec<Entry>> {
+    let changes = repo.worktree_changes(head)?;
+    refreshed(repo, db, head, &changes, |files| committed_files(files))
+}
+
+/// Refresh HEAD's history-match and file index in one transaction and read the
+/// refreshed files with `read`. A refresh that a missing Git blob left
+/// incomplete is rolled back after the read.
+fn refreshed<T>(
+    repo: &Repository,
+    db: &mut Connection,
+    head: &str,
+    changes: &WorktreeChanges,
+    read: impl FnOnce(&mut Savepoint) -> Result<T>,
+) -> Result<T> {
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     history::refresh_live(&tx, head)?;
     index::create_schema(&tx)?;
-    let changes = repo.worktree_changes(head)?;
     let mut files = tx.savepoint()?;
     let incomplete = matches!(
-        index::refresh(&files, repo, head, None, Some(&changes))?,
+        index::refresh(&files, repo, head, None, Some(changes))?,
         index::Refresh::Incomplete
     );
-    let committed = committed_files(&files)?;
+    let value = read(&mut files)?;
     if incomplete {
         files.rollback()?;
     }
     files.commit()?;
     tx.commit()?;
-    Ok(committed)
+    Ok(value)
 }
 
 fn committed_files(db: &Connection) -> Result<Vec<Entry>> {

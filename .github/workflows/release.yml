@@ -23,7 +23,7 @@ jobs:
             sha256: 76ff670550dc23e58ea9bc53b5149b99a44e63b34b524f7b8547469aaa0dcb8c
             library: onnxruntime/capi/libonnxruntime.so.1.23.2
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             wheel: https://files.pythonhosted.org/packages/1b/9e/f748cd64161213adeef83d0cb16cb8ace1e62fa501033acdd9f9341fff57/onnxruntime-1.23.2-cp312-cp312-macosx_13_0_arm64.whl
             sha256: b8f029a6b98d3cf5be564d52802bb50a8489ab73409fa9db0bf583eabb7c2321
             library: onnxruntime/capi/libonnxruntime.1.23.2.dylib

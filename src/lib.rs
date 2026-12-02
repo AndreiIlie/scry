@@ -53,7 +53,7 @@ pub fn run_locate_command<E: SemanticEncoder>(
             err,
             "scry: warming up; ranked by text and Git history until it finishes"
         )?;
-        return run_locate_output(repo, data_dir, query, &DisabledEncoder, json, out);
+        return locate_output(repo, data_dir, query, &DisabledEncoder, false, json, out);
     }
     run_locate_output(repo, data_dir, query, &load_encoder()?, json, out)
 }
@@ -64,12 +64,25 @@ pub fn run_locate_output(
     query: &str,
     encoder: &dyn SemanticEncoder,
     json: bool,
+    out: impl Write,
+) -> Result<()> {
+    locate_output(repo, data_dir, query, encoder, true, json, out)
+}
+
+/// Without `saved`, rank with equal weights and no query adapter, reading neither file.
+fn locate_output(
+    repo: &Repository,
+    data_dir: &Path,
+    query: &str,
+    encoder: &dyn SemanticEncoder,
+    saved: bool,
+    json: bool,
     mut out: impl Write,
 ) -> Result<()> {
     let mut db = store::open_at(repo, data_dir)?;
     let head = repo.head()?;
     store::mine(&mut db, repo, &head)?;
-    let paths = rank::live(repo, &mut db, &head, query, data_dir, encoder, json)?;
+    let paths = rank::live(repo, &mut db, &head, query, data_dir, encoder, saved, json)?;
     if json {
         #[derive(serde::Serialize)]
         struct Hit<'a> {
@@ -161,8 +174,9 @@ pub enum Init {
     Foreground,
     /// Read Git history here, then continue in a background process.
     Background,
-    /// Continue a warm-up whose lock this process received as its standard input.
-    BackgroundChild,
+    /// Continue a warm-up whose lock this process received as its standard input,
+    /// encoding and training at the commit whose history and index it prepared.
+    BackgroundChild { head: String },
 }
 
 /// Mine history, index HEAD, encode its committed files and train the ranker, holding
@@ -176,7 +190,7 @@ pub fn run_init<E: SemanticEncoder>(
     mut err: impl Write,
 ) -> Result<()> {
     let warmup = match mode {
-        Init::BackgroundChild => None,
+        Init::BackgroundChild { .. } => None,
         Init::Foreground | Init::Background => match warmup::start(repo, data_dir)? {
             Some(warmup) => Some(warmup),
             None => {
@@ -189,16 +203,28 @@ pub fn run_init<E: SemanticEncoder>(
         },
     };
     let encoder = load_encoder()?;
-    writeln!(err, "scry: reading Git history")?;
     let mut db = store::open_at(repo, data_dir)?;
-    let head = repo.head()?;
-    store::mine(&mut db, repo, &head)?;
-    let committed = rank::index_head(repo, &mut db, &head)?;
-    writeln!(err, "scry: indexing {} files", committed.len())?;
-    if let Init::Background = mode
-        && let Some(warmup) = warmup
-    {
-        let log = warmup.detach(repo, data_dir)?;
+    let background = matches!(mode, Init::Background);
+    let (head, committed) = match mode {
+        Init::BackgroundChild { head } => {
+            let committed = repo
+                .tree(&head)?
+                .into_iter()
+                .filter(|e| e.is_blob)
+                .collect();
+            (head, committed)
+        }
+        Init::Foreground | Init::Background => {
+            writeln!(err, "scry: reading Git history")?;
+            let head = repo.head()?;
+            store::mine(&mut db, repo, &head)?;
+            let committed = rank::index_head(repo, &mut db, &head)?;
+            writeln!(err, "scry: indexing {} files", committed.len())?;
+            (head, committed)
+        }
+    };
+    if background && let Some(warmup) = warmup {
+        let log = warmup.detach(repo, data_dir, &head)?;
         writeln!(
             err,
             "scry: warming up in the background; log: {}",

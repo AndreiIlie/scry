@@ -67,8 +67,8 @@ enum Command {
         /// Return once Git history is read and finish in the background.
         #[arg(long)]
         background: bool,
-        #[arg(long = scry::BACKGROUND_CHILD_FLAG, hide = true)]
-        background_child: bool,
+        #[arg(long = scry::BACKGROUND_CHILD_FLAG, hide = true, value_name = "COMMIT")]
+        background_child: Option<String>,
     },
 }
 
@@ -149,9 +149,9 @@ fn main() -> Result<()> {
             &repo()?,
             &scry::store::data_root()?,
             match (background, background_child) {
-                (_, true) => scry::Init::BackgroundChild,
-                (true, false) => scry::Init::Background,
-                (false, false) => scry::Init::Foreground,
+                (_, Some(head)) => scry::Init::BackgroundChild { head },
+                (true, None) => scry::Init::Background,
+                (false, None) => scry::Init::Foreground,
             },
             OnnxEncoder::load,
             io::stdout().lock(),

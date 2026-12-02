@@ -34,7 +34,7 @@ scry slice src/cache.rs --symbol Cache::refresh
 
 ## Commands
 
-Every command runs in the current checkout, or in another one with `--repo PATH`.
+Every command but `install-agent` runs in the current checkout, or in another one with `--repo PATH`.
 
 ### `scry init`
 
@@ -120,7 +120,7 @@ Replays past fixes as queries and scores the ranking against the files each fix 
 - Each linked issue or pull request with usable pre-fix wording supplies one query. Otherwise the commit message does, if the commit has one parent, changes at most 30 files (a rename counts once), and contains descriptive prose.
 - Descriptive prose is an alphanumeric word left after stripping the Git trailer block and issue references (`#42`, `owner/repo#42`, `KEY-42`) with their closing verbs, other than `bug`, `bugs`, `change`, `changes`, `chore`, `cleanup`, `fix`, `fixed`, `fixes`, `fmt`, `format`, `formatting`, `reformat`, `update`, `updated`, `updates`, and `wip`, in any capitalization.
 - Relevant files are the fix's changed paths from its first parent, using old paths for renames and deletions. Additions are counted separately. A query with no eligible parent path is skipped.
-- It uses its own in-memory index, reuses frozen vectors only for `fix~1` paths and blobs, and never reads or writes `ranker.json` or the repository's `adapter.json`.
+- It uses its own in-memory index, reuses frozen vectors only for `fix~1` paths and blobs, and never reads or writes `ranker.json`. It ignores the repository's `adapter.json` and evaluates an adapter only from `--adapter PATH`.
 
 It reports:
 
@@ -149,7 +149,7 @@ The signals are fused by reciprocal rank with equal weights. Once `scry train` o
 - Release binaries write their embedded ONNX Runtime once to `~/.local/share/scry/onnxruntime/` and load it from there.
 - `ORT_DYLIB_PATH` names an ONNX Runtime 1.23.x library to load instead, in any build.
 - The model comes from the Hugging Face cache (`$HF_HOME/hub`, by default `~/.cache/huggingface/hub`). On a miss, Scry downloads `tokenizer.json`, `onnx_config.json`, and the INT8 or FP32 weights from one model revision.
-- `init`, `locate`, `train`, `benchmark`, and `export-adapter` need the runtime and the model. If either cannot load, the command exits with setup instructions.
+- `init`, `locate`, `train`, `benchmark`, and `export-adapter` need the runtime and the model; while a warm-up runs, `locate` needs only the runtime. If either cannot load, the command exits with setup instructions.
 
 ## Benchmark method
 

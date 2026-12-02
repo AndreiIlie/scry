@@ -26,16 +26,41 @@ fn load_library(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` is an ONNX Runtime that ort accepts, checked without ort's
+/// own load: ort records its library as loaded even when loading fails.
 #[cfg(not(feature = "bundled-ort"))]
-fn probe_prefix(prefix: &Path, pattern: &str) -> bool {
-    let Some(prefix) = prefix.to_str() else {
-        return false;
-    };
-    let pattern = format!("{}/{}", glob::Pattern::escape(prefix), pattern);
+fn usable(path: &Path) -> bool {
+    use std::ffi::CStr;
+    // SAFETY: opening the library runs its initialisers, as ort's own load does,
+    // and its entry point and version string follow ONNX Runtime's C API.
+    unsafe {
+        let Ok(library) = libloading::Library::new(path) else {
+            return false;
+        };
+        let Ok(get_base) = library
+            .get::<unsafe extern "system" fn() -> *const ort::sys::OrtApiBase>(b"OrtGetApiBase")
+        else {
+            return false;
+        };
+        let base = get_base();
+        if base.is_null() {
+            return false;
+        }
+        CStr::from_ptr(((*base).GetVersionString)())
+            .to_str()
+            .ok()
+            .and_then(|version| version.split('.').nth(1)?.parse::<u32>().ok())
+            .is_some_and(|minor| minor >= ort::MINOR_VERSION)
+    }
+}
+
+#[cfg(not(feature = "bundled-ort"))]
+fn probe_prefix(prefix: &Path, pattern: &str) -> Option<PathBuf> {
+    let pattern = format!("{}/{}", glob::Pattern::escape(prefix.to_str()?), pattern);
     glob::glob(&pattern)
         .expect("fixed library glob")
         .flatten()
-        .any(|path| path.is_file() && load_library(&path).is_ok())
+        .find(|path| path.is_file() && usable(path))
 }
 
 fn init_runtime(explicit: Option<&Path>) -> Result<()> {
@@ -102,12 +127,10 @@ fn write_library(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
     {
         return Ok(path);
     }
-    let temp = dir.join(format!(".{NAME}.{}", std::process::id()));
     fs::create_dir_all(dir)
-        .and_then(|()| fs::write(&temp, bytes))
-        .and_then(|()| fs::rename(&temp, &path))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&temp);
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            crate::store::write_atomic(&path, |file| Ok(io::Write::write_all(file, bytes)?))
         })
         .with_context(|| {
             format!(
@@ -118,11 +141,24 @@ fn write_library(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Load the first compatible ONNX Runtime found on this system.
 #[cfg(not(feature = "bundled-ort"))]
 fn init_default_runtime() -> Result<()> {
+    let path = find_default_runtime()
+        .with_context(|| format!("Cannot find a compatible ONNX Runtime. {RUNTIME_HELP}"))?;
+    load_library(&path).with_context(|| {
+        format!(
+            "Cannot load ONNX Runtime from '{}'. {RUNTIME_HELP}",
+            path.display()
+        )
+    })
+}
+
+#[cfg(not(feature = "bundled-ort"))]
+fn find_default_runtime() -> Option<PathBuf> {
     for name in ["libonnxruntime.so", "libonnxruntime.so.1"] {
-        if load_library(Path::new(name)).is_ok() {
-            return Ok(());
+        if usable(Path::new(name)) {
+            return Some(PathBuf::from(name));
         }
     }
 
@@ -138,23 +174,21 @@ fn init_default_runtime() -> Result<()> {
     }
     prefixes.extend(["/usr", "/usr/local"].map(PathBuf::from));
     for prefix in &prefixes {
-        if probe_prefix(prefix, "lib/libonnxruntime.so*")
-            || probe_prefix(
+        let found = probe_prefix(prefix, "lib/libonnxruntime.so*").or_else(|| {
+            probe_prefix(
                 prefix,
                 "lib/python*/site-packages/onnxruntime/capi/libonnxruntime.so*",
             )
-        {
-            return Ok(());
+        });
+        if found.is_some() {
+            return found;
         }
     }
     let uv = env::var_os("UV_CACHE_DIR")
         .map(PathBuf::from)
         .or_else(|| env::var_os("XDG_CACHE_HOME").map(|p| PathBuf::from(p).join("uv")))
         .or_else(|| env::home_dir().map(|p| p.join(".cache/uv")));
-    if uv.is_some_and(|p| probe_prefix(&p, "archive-v*/*/onnxruntime/capi/libonnxruntime.so*")) {
-        return Ok(());
-    }
-    anyhow::bail!("Cannot find a compatible ONNX Runtime. {RUNTIME_HELP}")
+    probe_prefix(&uv?, "archive-v*/*/onnxruntime/capi/libonnxruntime.so*")
 }
 
 struct ModelFiles {
@@ -325,8 +359,8 @@ mod tests {
         let inode = fs::metadata(&path).unwrap().ino();
         assert_eq!(write_library(&dir, b"runtime").unwrap(), path);
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-        assert_eq!(write_library(&dir, b"newer runtime").unwrap(), path);
-        assert_eq!(fs::read(&path).unwrap(), b"newer runtime");
+        assert_eq!(write_library(&dir, b"changed").unwrap(), path);
+        assert_eq!(fs::read(&path).unwrap(), b"changed");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
