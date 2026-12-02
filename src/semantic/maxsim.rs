@@ -36,15 +36,31 @@ pub fn score_files(
     query: &ArrayView2<'_, f32>,
     files: &[(Vec<u8>, Arc<FileChunks>)],
 ) -> Vec<(Vec<u8>, f64)> {
+    score_with(query, files, |path, score, _| (path.to_vec(), score))
+}
+
+pub(crate) fn score_with<T: Send>(
+    query: &ArrayView2<'_, f32>,
+    files: &[(Vec<u8>, Arc<FileChunks>)],
+    result: impl Fn(&[u8], f64, usize) -> T + Sync,
+) -> Vec<T> {
     files
         .par_iter()
         .filter_map(|(path, file)| {
-            let best = file
+            let (index, best) = file
                 .chunks
                 .iter()
-                .map(|chunk| maxsim_chunk(query, chunk))
-                .reduce(f32::max)?;
-            Some((path.clone(), f64::from(best)))
+                .enumerate()
+                .map(|(i, chunk)| (i, maxsim_chunk(query, chunk)))
+                .reduce(|(index, best), (i, score)| {
+                    let winner = if score > best || best.is_nan() {
+                        i
+                    } else {
+                        index
+                    };
+                    (winner, best.max(score))
+                })?;
+            Some(result(path, f64::from(best), index))
         })
         .collect()
 }

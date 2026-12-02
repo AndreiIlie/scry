@@ -1,6 +1,8 @@
 use std::ops::Range;
 use std::path::Path;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, Parser, Tree};
+
+pub(crate) mod symbol;
 
 pub const CHUNKER_VERSION: &str = "ast-v1";
 const PARSE_LIMIT: usize = 512 * 1024;
@@ -117,50 +119,64 @@ fn extend_scope(scope: &str, name: &str) -> String {
     suffix(&format!("{scope}::{name}"), 112).to_owned()
 }
 
+#[derive(Clone, Default)]
+struct Scope {
+    header: String,
+    node: Option<usize>,
+}
+
+impl Scope {
+    fn child(&self, name: &str, node: Node<'_>) -> Self {
+        Self {
+            header: extend_scope(&self.header, name),
+            node: Some(node.id()),
+        }
+    }
+}
+
 struct Chunks<'a> {
     file: &'a str,
-    output: Vec<String>,
-    pending: String,
-    scope: String,
+    text: &'a str,
+    emit: &'a mut dyn FnMut(Range<usize>, &Scope),
+    pending: Range<usize>,
+    scope: Scope,
 }
 
 impl Chunks<'_> {
-    fn header_len(&self, scope: &str) -> usize {
+    fn header_len(&self, scope: &Scope) -> usize {
         "File: \n\n".len()
             + self.file.len()
-            + if scope.is_empty() {
+            + if scope.header.is_empty() {
                 0
             } else {
-                "\nScope: ".len() + scope.len()
+                "\nScope: ".len() + scope.header.len()
             }
     }
 
     fn flush(&mut self) {
-        if !self.pending.trim().is_empty() {
-            let mut chunk = format!("File: {}", self.file);
-            if !self.scope.is_empty() {
-                chunk.push_str("\nScope: ");
-                chunk.push_str(&self.scope);
-            }
-            chunk.push_str("\n\n");
-            chunk.push_str(&self.pending);
-            self.output.push(chunk);
+        if !self.text[self.pending.clone()].trim().is_empty() {
+            (self.emit)(self.pending.clone(), &self.scope);
         }
-        self.pending.clear();
+        self.pending.start = self.pending.end;
     }
 
-    fn append(&mut self, scope: &str, source: &str) {
-        if self.scope != scope
+    fn append(&mut self, scope: &Scope, source: &str) {
+        if self.scope.header != scope.header
             || self.header_len(scope) + self.pending.len() + source.len() > TARGET
         {
             self.flush();
-            self.scope.clear();
-            self.scope.push_str(scope);
         }
-        self.pending.push_str(source);
+        if self.pending.is_empty() {
+            self.scope.clone_from(scope);
+        } else if !source.is_empty() && self.scope.node != scope.node {
+            // Identical embedding headers can group adjacent, distinct declarations.
+            self.scope.node = None;
+        }
+        // The traversal supplies contiguous slices of the original text in byte order.
+        self.pending.end += source.len();
     }
 
-    fn split_text(&mut self, scope: &str, mut source: &str) {
+    fn split_text(&mut self, scope: &Scope, mut source: &str) {
         let header = self.header_len(scope);
         while source.len() + header > TARGET {
             let target = source.floor_char_boundary(TARGET - header);
@@ -189,11 +205,14 @@ impl Chunks<'_> {
 }
 
 enum Part<'tree> {
-    Node(Node<'tree>, usize, String),
-    Text(Range<usize>, String),
+    Node(Node<'tree>, usize, Scope),
+    Text(Range<usize>, Scope),
 }
 
-fn parse(path: &str, text: &str, chunks: &mut Chunks<'_>) -> Option<()> {
+pub(crate) fn syntax_tree(path: &str, text: &str) -> Option<Tree> {
+    if text.len() > PARSE_LIMIT {
+        return None;
+    }
     let mut parser = Parser::new();
     parser.set_language(&language(path)?).ok()?;
     let tree = parser.parse(text, None)?;
@@ -207,7 +226,16 @@ fn parse(path: &str, text: &str, chunks: &mut Chunks<'_>) -> Option<()> {
         return None;
     }
 
-    let mut stack = vec![Part::Node(root, 0, String::new())];
+    Some(tree)
+}
+
+fn sibling_namespace(node: Node<'_>) -> bool {
+    node.kind() == "file_scoped_namespace_declaration"
+        || (node.kind() == "namespace_definition" && node.child_by_field_name("body").is_none())
+}
+
+fn split_tree(root: Node<'_>, text: &str, chunks: &mut Chunks<'_>) {
+    let mut stack = vec![Part::Node(root, 0, Scope::default())];
     while let Some(part) = stack.pop() {
         let (node, start, mut scope) = match part {
             Part::Node(node, start, scope) => (node, start, scope),
@@ -217,7 +245,7 @@ fn parse(path: &str, text: &str, chunks: &mut Chunks<'_>) -> Option<()> {
             }
         };
         if let Some(name) = scope_name(node, text).filter(|name| !name.is_empty()) {
-            scope = extend_scope(&scope, name);
+            scope = scope.child(name, node);
         }
         let source = &text[start..node.end_byte()];
         let wrapper = matches!(
@@ -251,12 +279,10 @@ fn parse(path: &str, text: &str, chunks: &mut Chunks<'_>) -> Option<()> {
             }
             stack.push(Part::Node(child, cursor, sibling_scope.clone()));
             cursor = child.end_byte();
-            if (child.kind() == "file_scoped_namespace_declaration"
-                || (child.kind() == "namespace_definition"
-                    && child.child_by_field_name("body").is_none()))
+            if sibling_namespace(child)
                 && let Some(name) = scope_name(child, text)
             {
-                sibling_scope = extend_scope(&scope, name);
+                sibling_scope = scope.child(name, child);
             }
         }
         if cursor < node.end_byte() {
@@ -264,28 +290,101 @@ fn parse(path: &str, text: &str, chunks: &mut Chunks<'_>) -> Option<()> {
         }
         stack[base..].reverse();
     }
-    Some(())
+}
+
+fn visit_chunks(
+    file: &str,
+    text: &str,
+    tree: Option<&Tree>,
+    emit: &mut dyn FnMut(Range<usize>, &Scope),
+) {
+    let mut chunks = Chunks {
+        file,
+        text,
+        emit,
+        pending: 0..0,
+        scope: Scope::default(),
+    };
+    if let Some(tree) = tree {
+        split_tree(tree.root_node(), text, &mut chunks);
+    } else {
+        chunks.split_text(&Scope::default(), text);
+    }
+    chunks.flush();
 }
 
 pub fn chunk_file(path: &[u8], bytes: &[u8]) -> Vec<String> {
-    let Some(text) = crate::index::text(bytes) else {
+    let Some(text) = crate::index::text(bytes).filter(|s| !s.trim().is_empty()) else {
         return vec![];
     };
-    if text.trim().is_empty() {
-        return vec![];
-    }
     let path = String::from_utf8_lossy(path);
-    let mut chunks = Chunks {
-        file: suffix(&path, 120),
-        output: Vec::new(),
-        pending: String::new(),
-        scope: String::new(),
+    let file = suffix(&path, 120);
+    let tree = syntax_tree(&path, text);
+    let mut chunks = Vec::new();
+    visit_chunks(file, text, tree.as_ref(), &mut |range, scope| {
+        let mut chunk = format!("File: {file}");
+        if !scope.header.is_empty() {
+            chunk.push_str("\nScope: ");
+            chunk.push_str(&scope.header);
+        }
+        chunk.push_str("\n\n");
+        chunk.push_str(&text[range]);
+        chunks.push(chunk);
+    });
+    chunks
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub(crate) struct SourceSpan {
+    location: String,
+    start_line: usize,
+    end_line: usize,
+    scope: Option<String>,
+    signature: Option<String>,
+}
+
+pub(crate) fn winning_span(path: &[u8], bytes: &[u8], winner: usize) -> anyhow::Result<SourceSpan> {
+    use anyhow::Context;
+    let text = crate::index::text(bytes).context("winning chunk requires text")?;
+    let path = String::from_utf8_lossy(path);
+    let tree = syntax_tree(&path, text);
+    let mut index = 0;
+    let mut found = None;
+    visit_chunks(
+        suffix(&path, 120),
+        text,
+        tree.as_ref(),
+        &mut |range, scope| {
+            if index == winner {
+                found = Some((range, scope.node));
+            }
+            index += 1;
+        },
+    );
+    let (range, owner) = found.context("winning chunk missing from scored source")?;
+    // Separators between declarations can start on the previous declaration's last line.
+    let body = &text[range.clone()];
+    let first = range.start + body.len() - body.trim_start().len();
+    let last = range.start + body.trim_end().len();
+    let start_line = 1 + text[..first].bytes().filter(|b| *b == b'\n').count();
+    let end_line = start_line + text[first..last].bytes().filter(|b| *b == b'\n').count();
+    let mut span = SourceSpan {
+        location: format!("{path}:{start_line}-{end_line}"),
+        start_line,
+        end_line,
+        scope: None,
+        signature: None,
     };
-    if text.len() > PARSE_LIMIT || parse(&path, text, &mut chunks).is_none() {
-        chunks.split_text("", text);
+    if let (Some(tree), Some(owner)) = (tree, owner) {
+        symbol::visit(&tree, text, |node, scope| {
+            if node.id() == owner {
+                span.scope = Some(scope.to_owned());
+                span.signature = Some(symbol::signature(node, text));
+            }
+            Ok(())
+        })?;
     }
-    chunks.flush();
-    chunks.output
+    Ok(span)
 }
 
 #[cfg(test)]
@@ -325,10 +424,13 @@ mod tests {
         ] {
             let chunks = chunk_file(path.as_bytes(), code.as_bytes());
             let header = format!("File: {path}\nScope: {scope}\n\n");
-            assert!(
-                chunks.iter().any(|c| c.starts_with(&header)),
-                "{path}: {chunks:?}"
-            );
+            let winning = chunks
+                .iter()
+                .position(|c| c.starts_with(&header))
+                .unwrap_or_else(|| panic!("{path}: {chunks:?}"));
+            let span = winning_span(path.as_bytes(), code.as_bytes(), winning).unwrap();
+            assert_eq!(span.scope.as_deref(), Some(scope), "{path}");
+            assert!(span.signature.is_some_and(|s| !s.is_empty()), "{path}");
         }
     }
 

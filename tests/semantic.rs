@@ -545,3 +545,54 @@ fn both_ranking_commands_report_the_missing_cpu_runtime_before_model_download() 
     }
     Ok(())
 }
+
+#[test]
+fn json_locate_reports_the_winning_chunk_from_the_scored_snapshot() -> Result<()> {
+    let f = Fixture::new()?;
+    let source = "fn first() {}\n\nfn paired() {\n    work();\n}\nfn paired_tie() {}\n";
+    f.write("code.rs", source.as_bytes())?;
+    f.write("notes.txt", b"mild clue\n")?;
+    f.write("binary", b"x\0")?;
+    f.commit(1, "initial")?;
+    let repo = Repository::open(&f.repo)?;
+    let enc = FakeEncoder::default();
+    let locate = || -> Result<Vec<serde_json::Value>> {
+        let mut out = Vec::new();
+        scry::run_locate_output(&repo, &f.data_root(), "symptom", &enc, true, &mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    };
+
+    let clean = locate()?;
+    let counts = enc.counts();
+    assert_eq!(locate()?, clean);
+    let plain = f.locate_with_encoder(&f.repo, "symptom", &enc)?;
+    assert_eq!(clean.len(), plain.len());
+    for (hit, (path, score)) in clean.iter().zip(plain) {
+        assert_eq!(hit["path"], path);
+        assert!((hit["score"].as_f64().unwrap() - score).abs() < 1e-14);
+    }
+    assert_eq!(enc.counts(), counts);
+    assert_eq!(
+        clean[0]["span"],
+        serde_json::json!({
+            "location": "code.rs:3-5", "start_line": 3, "end_line": 5,
+            "scope": "paired", "signature": "fn paired()"
+        })
+    );
+    assert_eq!(
+        clean[1]["span"],
+        serde_json::json!({
+            "location": "notes.txt:1-1", "start_line": 1, "end_line": 1,
+            "scope": null, "signature": null
+        })
+    );
+    assert!(clean[2]["span"].is_null());
+    f.write("code.rs", format!("\n\n{source}").as_bytes())?;
+    let dirty = locate()?;
+    assert_eq!(dirty[0]["span"]["location"], "code.rs:5-7");
+    assert_eq!(
+        f.scry(&f.repo, &["slice", "code.rs", "--lines", "5-7"])?,
+        "fn paired() {\n    work();\n}\n"
+    );
+    Ok(())
+}

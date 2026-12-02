@@ -1,0 +1,86 @@
+use std::{io::Write, path::Path};
+
+use crate::{
+    chunk::{symbol, syntax_tree},
+    git::Repository,
+    index,
+};
+use anyhow::{Context, Result, bail, ensure};
+
+pub enum Slice<'a> {
+    Lines(&'a str),
+    Symbol(&'a str),
+    Skeleton,
+}
+
+pub fn run_slice(
+    repo: &Repository,
+    path: &Path,
+    selection: Slice<'_>,
+    mut out: impl Write,
+) -> Result<()> {
+    let bytes = repo.read_worktree_file(path)?;
+    let text = index::text(&bytes).context("slice requires UTF-8 text without NUL bytes")?;
+    if let Slice::Lines(range) = selection {
+        let (start, end) = range
+            .split_once('-')
+            .context("expected --lines START-END")?;
+        let start = start.parse::<usize>().context("invalid start line")?;
+        let end = end.parse::<usize>().context("invalid end line")?;
+        ensure!(start > 0 && end >= start, "expected 1 <= START <= END");
+        let mut offset = 0;
+        let mut begin = 0;
+        for (i, line) in text.split_inclusive('\n').enumerate() {
+            if i + 1 == start {
+                begin = offset;
+            }
+            offset += line.len();
+            if i + 1 == end {
+                out.write_all(&bytes[begin..offset])?;
+                return Ok(());
+            }
+        }
+        bail!("line range {range} outside file");
+    }
+
+    let tree = syntax_tree(&path.to_string_lossy(), text)
+        .context("no syntax tree available for this file")?;
+    let mut matches = Vec::new();
+    symbol::visit(&tree, text, |node, scope| {
+        match selection {
+            Slice::Skeleton => {
+                let def = symbol::definition(node, text);
+                writeln!(
+                    out,
+                    "{}-{}\t{}\t{}",
+                    def.first_line,
+                    def.last_line,
+                    scope,
+                    symbol::signature(node, text)
+                )?;
+            }
+            Slice::Symbol(target) if scope == target => {
+                matches.push(symbol::definition(node, text))
+            }
+            _ => (),
+        }
+        Ok(())
+    })?;
+    if let Slice::Symbol(scope) = selection {
+        match &matches[..] {
+            [found] => out.write_all(&bytes[found.bytes.clone()])?,
+            [] => bail!("symbol {scope:?} not found"),
+            candidates => {
+                let ranges: Vec<_> = candidates
+                    .iter()
+                    .map(|d| format!("{}-{}", d.first_line, d.last_line))
+                    .collect();
+                bail!(
+                    "ambiguous symbol {scope:?}, candidate line ranges: {}",
+                    ranges.join(", ")
+                );
+            }
+        }
+    }
+    Ok(())
+}

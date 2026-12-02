@@ -486,6 +486,18 @@ impl Repository {
         Ok(contents)
     }
 
+    pub(crate) fn read_worktree_file(&self, path: &Path) -> Result<Vec<u8>> {
+        ensure!(
+            path.components().all(|c| matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )),
+            "expected a repository-relative path"
+        );
+        self.disk_blob(path.as_os_str().as_encoded_bytes())?
+            .with_context(|| format!("working-tree file unavailable: {}", path.display()))
+    }
+
     fn disk_blob(&self, name: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut path = self.git.root.clone();
         let mut components = path_from_git(name)?.iter().peekable();

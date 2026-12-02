@@ -1,7 +1,7 @@
 use std::{io, num::NonZeroUsize, path::PathBuf};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use scry::{git::Repository, semantic::OnnxEncoder};
 
 #[derive(Parser)]
@@ -19,7 +19,18 @@ enum Command {
     /// Import dated issue and pull-request snapshots from JSON Lines.
     Import { file: PathBuf },
     /// Rank paths in the current working tree.
-    Locate { query: String },
+    Locate {
+        query: String,
+        /// Output ranked paths and winning chunk spans as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read lines, an exact definition, or a declaration skeleton from one working-tree file.
+    Slice {
+        path: PathBuf,
+        #[command(flatten)]
+        selection: Selection,
+    },
     /// Evaluate historical queries at their fixing commits' first parents.
     Benchmark {
         /// Optional adapter.json to evaluate on strictly post-cutoff holdout cases.
@@ -48,32 +59,54 @@ enum Command {
     },
 }
 
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct Selection {
+    /// Copy an inclusive, one-based range of lines.
+    #[arg(long, value_name = "START-END")]
+    lines: Option<String>,
+    /// Copy a definition by its exact qualified scope.
+    #[arg(long, value_name = "SCOPE")]
+    symbol: Option<String>,
+    /// List declaration ranges, qualified scopes and signatures in source order.
+    #[arg(long)]
+    skeleton: bool,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let repo = match cli.repo {
         Some(path) => Repository::open(&path)?,
         None => Repository::current()?,
     };
-    let data_dir = scry::store::data_root()?;
     match cli.command {
-        Command::Import { file } => scry::run_import(&repo, &data_dir, &file),
-        Command::Locate { query } => scry::run_locate(
+        Command::Import { file } => scry::run_import(&repo, &scry::store::data_root()?, &file),
+        Command::Locate { query, json } => scry::run_locate_output(
             &repo,
-            &data_dir,
+            &scry::store::data_root()?,
             &query,
             &OnnxEncoder::load()?,
+            json,
             io::stdout().lock(),
         ),
+        Command::Slice { path, selection } => {
+            let selection = match (&selection.lines, &selection.symbol) {
+                (Some(range), _) => scry::Slice::Lines(range),
+                (_, Some(scope)) => scry::Slice::Symbol(scope),
+                _ => scry::Slice::Skeleton,
+            };
+            scry::run_slice(&repo, &path, selection, io::stdout().lock())
+        }
         Command::Benchmark { adapter } => scry::run_benchmark(
             &repo,
-            &data_dir,
+            &scry::store::data_root()?,
             &OnnxEncoder::load()?,
             adapter.as_deref(),
             io::stdout().lock(),
         ),
         Command::Train { max_cases } => scry::run_train(
             &repo,
-            &data_dir,
+            &scry::store::data_root()?,
             &OnnxEncoder::load()?,
             max_cases.get(),
             io::stdout().lock(),
@@ -85,7 +118,7 @@ fn main() -> Result<()> {
             until,
         } => scry::run_export_adapter(
             &repo,
-            &data_dir,
+            &scry::store::data_root()?,
             &OnnxEncoder::load()?,
             &output,
             max_cases.get(),

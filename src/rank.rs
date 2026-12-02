@@ -6,11 +6,12 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ndarray::Array2;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
+    chunk::{SourceSpan, winning_span},
     git::{Entry, Repository, TreeDelta},
     history::FixLinks,
     index,
@@ -32,6 +33,7 @@ use touches::TouchHistory;
 pub struct RankedPath {
     pub path: Vec<u8>,
     pub score: f64,
+    pub span: Option<SourceSpan>,
 }
 
 pub(crate) struct BenchmarkRanker<'a> {
@@ -91,7 +93,7 @@ impl<'a> BenchmarkRanker<'a> {
                 .iter()
                 .map(|(path, (_, chunks))| (path.clone(), chunks.clone()))
                 .collect();
-            fuse_semantic(&mut adapted, adapted_query, &files);
+            fuse_semantic(&mut adapted, adapted_query, &files, |_, _| {});
         }
         adapted
     }
@@ -134,7 +136,7 @@ impl<'a> BenchmarkRanker<'a> {
                     .iter()
                     .map(|(path, (_, chunks))| (path.clone(), chunks.clone()))
                     .collect();
-                fuse_semantic(&mut scores, &embedding, &files);
+                fuse_semantic(&mut scores, &embedding, &files, |_, _| {});
                 query_embedding = Some(embedding);
             }
         }
@@ -155,6 +157,7 @@ pub(crate) fn live(
     query: &str,
     root: &Path,
     encoder: &dyn SemanticEncoder,
+    include_spans: bool,
 ) -> Result<Vec<RankedPath>> {
     let weights = model::load(&model::path(repo, root)?, encoder.model_key())?;
     let adapter = adapter::load(&adapter::path(repo, root)?, encoder.model_key())?;
@@ -192,6 +195,7 @@ pub(crate) fn live(
     }
     files.commit()?;
     tx.commit()?;
+    let mut winners = BTreeMap::new();
     if let Some(model) = model {
         let embedding = encoder.encode_query(query)?;
         if embedding.nrows() > 0 {
@@ -206,28 +210,73 @@ pub(crate) fn live(
                 .into_iter()
                 .map(|(path, (_, chunks))| (path, chunks))
                 .collect();
-            encode_worktree(changes, encoder, &mut files)?;
-            fuse_semantic(&mut scores, &query_embedding, &files);
+            encode_worktree(&changes, encoder, &mut files)?;
+            fuse_semantic(&mut scores, &query_embedding, &files, |path, index| {
+                if include_spans {
+                    winners.insert(path.to_vec(), index);
+                }
+            });
         }
     }
-    Ok(ranked(&scores, weights.as_ref())
+    let mut results: Vec<_> = ranked(&scores, weights.as_ref())
         .into_iter()
+        .take(10)
         .map(|(path, score)| RankedPath {
             path: path.to_vec(),
             score,
+            span: None,
         })
-        .collect())
+        .collect();
+
+    // Reconstruct metadata only for displayed winners, using the very same source snapshot.
+    let mut blob_hits = BTreeMap::new();
+    for (i, hit) in results.iter_mut().enumerate() {
+        if let Some(&index) = winners.get(&hit.path) {
+            if let Some(Some(bytes)) = changes.get(&hit.path) {
+                hit.span = Some(winning_span(&hit.path, bytes, index)?);
+            } else {
+                blob_hits.insert(hit.path.clone(), (i, index));
+            }
+        }
+    }
+    if !blob_hits.is_empty() {
+        repo.read_blobs(
+            committed.iter().filter(|e| blob_hits.contains_key(&e.path)),
+            |entry, bytes| {
+                let (i, index) = blob_hits[&entry.path];
+                let bytes = bytes.with_context(|| format!("missing winning blob {}", entry.oid))?;
+                results[i].span = Some(winning_span(&entry.path, bytes, index)?);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(results)
 }
 
 pub(crate) type Scores = BTreeMap<Vec<u8>, Signals>;
 type PathTouch = (Vec<u8>, i64, i64); // Path, latest timestamp, and commits shared with the seed.
 
-fn fuse_semantic(scores: &mut Scores, query: &Array2<f32>, files: &[(Vec<u8>, Arc<FileChunks>)]) {
-    let matches = maxsim::score_files(&query.view(), files);
-    let finite = || matches.iter().map(|(_, v)| *v).filter(|v| v.is_finite());
+fn fuse_semantic(
+    scores: &mut Scores,
+    query: &Array2<f32>,
+    files: &[(Vec<u8>, Arc<FileChunks>)],
+    mut record: impl FnMut(&[u8], usize),
+) {
+    let matches = maxsim::score_with(&query.view(), files, |path, score, index| {
+        (path.to_vec(), (score, index))
+    });
+    for (path, (_, index)) in &matches {
+        record(path, *index);
+    }
+    let finite = || {
+        matches
+            .iter()
+            .map(|(_, (v, _))| *v)
+            .filter(|v| v.is_finite())
+    };
     let low = finite().fold(f64::INFINITY, f64::min);
     let high = finite().fold(f64::NEG_INFINITY, f64::max);
-    let strength = |&v: &f64| {
+    let strength = |&(v, _): &(f64, usize)| {
         if v == f64::INFINITY {
             1.0
         } else if !v.is_finite() {
@@ -238,7 +287,13 @@ fn fuse_semantic(scores: &mut Scores, query: &Array2<f32>, files: &[(Vec<u8>, Ar
             1.0
         }
     };
-    fuse(scores, SEMANTIC, matches, |a, b| b.total_cmp(a), strength);
+    fuse(
+        scores,
+        SEMANTIC,
+        matches,
+        |a, b| b.0.total_cmp(&a.0),
+        strength,
+    );
 }
 
 fn share(value: f64, top: f64) -> f64 {

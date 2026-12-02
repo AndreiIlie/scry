@@ -470,6 +470,7 @@ mod tests {
             &mut scores,
             &array![[1., 0.]],
             &files.map(|(name, chunks)| (path(name), chunks)),
+            |_, _| {},
         );
 
         let rank = |r: f64| [61.0 / (60.0 + r), 2.0 / (1.0 + r)];

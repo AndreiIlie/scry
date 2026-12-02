@@ -160,7 +160,7 @@ impl SemanticCache {
 }
 
 pub(crate) fn encode_worktree(
-    changes: WorktreeChanges,
+    changes: &WorktreeChanges,
     encoder: &dyn SemanticEncoder,
     files: &mut Vec<(Vec<u8>, Arc<FileChunks>)>,
 ) -> Result<()> {
@@ -174,8 +174,8 @@ pub(crate) fn encode_worktree(
     });
     for (path, bytes) in changes {
         if let Some(bytes) = bytes {
-            let chunks = chunk_file(&path, &bytes);
-            batch.push(path, chunks)?;
+            let chunks = chunk_file(path, bytes);
+            batch.push(path.clone(), chunks)?;
         }
     }
     batch.flush()
