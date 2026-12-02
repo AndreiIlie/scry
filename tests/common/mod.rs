@@ -115,11 +115,22 @@ impl Fixture {
     }
 
     pub fn benchmark_output(&self, repo: &Path, encoder: &dyn SemanticEncoder) -> Result<String> {
+        self.benchmark_output_with_adapter(repo, encoder, None)
+    }
+
+    #[allow(dead_code)]
+    pub fn benchmark_output_with_adapter(
+        &self,
+        repo: &Path,
+        encoder: &dyn SemanticEncoder,
+        adapter: Option<&Path>,
+    ) -> Result<String> {
         let mut out = Vec::new();
         scry::run_benchmark(
             &Repository::open(repo)?,
             &self.data_root(),
             encoder,
+            adapter,
             &mut out,
         )?;
         Ok(String::from_utf8(out)?)

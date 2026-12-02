@@ -56,13 +56,14 @@ pub(crate) fn train(
     let history = db.transaction()?;
     let mut cases = Vec::new();
     let (mut imported, mut git) = (0, 0);
-    let skips = benchmark::visit_cases(
+    let (skips, _) = benchmark::visit_cases(
         repo,
         &history,
         head,
         semantic_cache,
         encoder,
         true,
+        false,
         |_, _, case, skips| {
             let (relevant, _) = benchmark::relevant(case.changes);
             if relevant.is_empty() {

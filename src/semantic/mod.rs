@@ -2,6 +2,7 @@ use anyhow::{Result, bail, ensure};
 use half::f16;
 use ndarray::Array2;
 
+pub mod adapter;
 pub(crate) mod cache;
 pub mod encoder;
 pub mod maxsim;

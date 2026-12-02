@@ -14,7 +14,7 @@ use crate::{
     history::FixLinks,
     index,
     semantic::{
-        FileChunks, SemanticEncoder,
+        FileChunks, SemanticEncoder, adapter,
         cache::{ActiveFiles, SemanticCache, encode_worktree},
         maxsim,
     },
@@ -42,6 +42,13 @@ pub(crate) struct BenchmarkRanker<'a> {
     semantic_cache: Option<SemanticCache>,
     active_semantic: ActiveFiles,
     encoder: &'a dyn SemanticEncoder,
+}
+
+pub(crate) struct CommitScores {
+    pub scores: Scores,
+    pub query_embedding: Option<Array2<f32>>,
+    /// Frozen MaxSim scores for files with chunks, sorted descending with path tie-break.
+    pub semantic_matches: Vec<(Vec<u8>, f64)>,
 }
 
 impl<'a> BenchmarkRanker<'a> {
@@ -72,6 +79,29 @@ impl<'a> BenchmarkRanker<'a> {
         self.touches.contains(index)
     }
 
+    pub fn active_semantic(&self) -> &ActiveFiles {
+        &self.active_semantic
+    }
+
+    /// Recompute only the semantic signal using an adapted query against the active fix~1 chunks.
+    pub fn with_adapted_semantic(&self, scores: &Scores, adapted_query: &Array2<f32>) -> Scores {
+        let mut adapted = scores.clone();
+        for signals in adapted.values_mut() {
+            signals.rank[SEMANTIC] = 0;
+            signals.strength[SEMANTIC] = 0.0;
+        }
+        if adapted_query.nrows() > 0 {
+            let files: Vec<_> = self
+                .active_semantic
+                .iter()
+                .map(|(path, (_, chunks))| (path.clone(), chunks.clone()))
+                .collect();
+            let mut matches = maxsim::score_files(&adapted_query.view(), &files);
+            fuse_semantic_matches(&mut adapted, &mut matches);
+        }
+        adapted
+    }
+
     /// The optional delta can come from scoring the previous fix. Refresh
     /// checks both endpoints before using it to index the requested parent.
     pub fn at_commit(
@@ -80,7 +110,7 @@ impl<'a> BenchmarkRanker<'a> {
         fix_time: i64,
         query: &str,
         delta: Option<TreeDelta<'_>>,
-    ) -> Result<Scores> {
+    ) -> Result<CommitScores> {
         let tx = self.index.transaction()?;
         let refresh = index::refresh(&tx, self.repo, revision, delta, None)?;
         if let index::Refresh::Applied { reset, changes } = refresh
@@ -116,6 +146,8 @@ impl<'a> BenchmarkRanker<'a> {
             .select(&tx, fix_time, &changes, |i| self.touches.contains(i))?;
         let mut scores = lexical_scores(&tx, query, HistoryScope::Benchmark(&mut self.touches))?;
         tx.commit()?;
+        let mut query_embedding = None;
+        let mut semantic_matches = Vec::new();
         if self.semantic_cache.is_some() && !query.trim().is_empty() {
             let embedding = self.encoder.encode_query(query)?;
             if embedding.nrows() > 0 {
@@ -124,10 +156,16 @@ impl<'a> BenchmarkRanker<'a> {
                     .iter()
                     .map(|(path, (_, chunks))| (path.clone(), chunks.clone()))
                     .collect();
-                fuse_semantic(&mut scores, &embedding, &files);
+                semantic_matches = maxsim::score_files(&embedding.view(), &files);
+                fuse_semantic_matches(&mut scores, &mut semantic_matches);
+                query_embedding = Some(embedding);
             }
         }
-        Ok(scores)
+        Ok(CommitScores {
+            scores,
+            query_embedding,
+            semantic_matches,
+        })
     }
 }
 
@@ -143,6 +181,7 @@ pub(crate) fn live(
     encoder: &dyn SemanticEncoder,
 ) -> Result<Vec<RankedPath>> {
     let weights = model::load(&model::path(repo, root)?, encoder.model_key())?;
+    let adapter = adapter::load(&adapter::path(repo, root)?, encoder.model_key())?;
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     history::refresh_live(&tx, head)?;
     index::create_schema(&tx)?;
@@ -178,8 +217,11 @@ pub(crate) fn live(
     files.commit()?;
     tx.commit()?;
     if let Some(model) = model {
-        let embedding = encoder.encode_query(query)?;
+        let mut embedding = encoder.encode_query(query)?;
         if embedding.nrows() > 0 {
+            if let Some(adapter) = &adapter {
+                embedding = adapter.transform(&embedding)?;
+            }
             let mut active = ActiveFiles::new();
             let mut cache = SemanticCache::open_at(repo, root)?;
             cache.load_committed(repo, model, encoder, committed.iter(), &mut active)?;
@@ -204,7 +246,11 @@ pub(crate) type Scores = BTreeMap<Vec<u8>, Signals>;
 type PathTouch = (Vec<u8>, i64, i64); // Path, latest timestamp, and commits shared with the seed.
 
 fn fuse_semantic(scores: &mut Scores, query: &Array2<f32>, files: &[(Vec<u8>, Arc<FileChunks>)]) {
-    let matches = maxsim::score_files(&query.view(), files);
+    let mut matches = maxsim::score_files(&query.view(), files);
+    fuse_semantic_matches(scores, &mut matches);
+}
+
+fn fuse_semantic_matches(scores: &mut Scores, matches: &mut [(Vec<u8>, f64)]) {
     let finite = || matches.iter().map(|(_, v)| *v).filter(|v| v.is_finite());
     let low = finite().fold(f64::INFINITY, f64::min);
     let high = finite().fold(f64::NEG_INFINITY, f64::max);
@@ -219,7 +265,7 @@ fn fuse_semantic(scores: &mut Scores, query: &Array2<f32>, files: &[(Vec<u8>, Ar
             1.0
         }
     };
-    fuse(scores, SEMANTIC, matches, |a, b| b.total_cmp(a), strength);
+    fuse_slice(scores, SEMANTIC, matches, |a, b| b.total_cmp(a), strength);
 }
 
 fn share(value: f64, top: f64) -> f64 {
@@ -298,7 +344,17 @@ fn fuse<T>(
     order: impl Fn(&T, &T) -> Ordering,
     strength: impl Fn(&T) -> f64,
 ) {
-    signal.sort_unstable_by(|(_, a), (_, b)| order(a, b));
+    fuse_slice(scores, slot, &mut signal, order, strength);
+}
+
+fn fuse_slice<T>(
+    scores: &mut Scores,
+    slot: usize,
+    signal: &mut [(Vec<u8>, T)],
+    order: impl Fn(&T, &T) -> Ordering,
+    strength: impl Fn(&T) -> f64,
+) {
+    signal.sort_unstable_by(|(pa, a), (pb, b)| order(a, b).then_with(|| pa.cmp(pb)));
     let mut rank = 1;
     for (i, (path, value)) in signal.iter().enumerate() {
         if i > 0 && !order(value, &signal[i - 1].1).is_eq() {

@@ -152,7 +152,14 @@ impl Repository {
     }
 
     pub fn head(&self) -> Result<String> {
-        let out = self.git.run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        self.resolve_commit("HEAD")
+    }
+
+    pub fn resolve_commit(&self, rev: &str) -> Result<String> {
+        let spec = format!("{rev}^{{commit}}");
+        let out = self
+            .git
+            .run(&["rev-parse", "--verify", "--end-of-options", &spec])?;
         Ok(str::from_utf8(&out)?.trim_end().to_owned())
     }
 

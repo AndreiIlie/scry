@@ -350,9 +350,13 @@ impl<'a> FixLinks<'a> {
     }
 
     pub fn resolve(&self) -> Result<ImportedCases> {
+        self.resolve_before(i64::MAX)
+    }
+
+    pub fn resolve_before(&self, before: i64) -> Result<ImportedCases> {
         let mut cases = ImportedCases::default();
         for r in 0..self.records.len() {
-            match self.resolve_record(r, i64::MAX, |_| true)? {
+            match self.resolve_record(r, before, |_| true)? {
                 Resolution::Missing => cases.missing_link += 1,
                 Resolution::Ambiguous => cases.ambiguous_link += 1,
                 Resolution::Blank => cases.missing_pre_fix_text += 1,

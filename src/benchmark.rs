@@ -2,10 +2,12 @@ use std::{
     collections::{BTreeMap, HashSet},
     io::Write,
     ops::ControlFlow,
+    path::Path,
     sync::LazyLock,
 };
 
 use anyhow::Result;
+use ndarray::Array2;
 use regex::Regex;
 use rusqlite::Connection;
 
@@ -16,7 +18,7 @@ use crate::{
         self, BenchmarkRanker, Scores,
         model::{self, MIN_TRAINING_CASES, TrainingCase, Weights},
     },
-    semantic::{SemanticEncoder, cache::SemanticCache},
+    semantic::{SemanticEncoder, adapter, cache::SemanticCache},
     store,
 };
 
@@ -136,6 +138,13 @@ impl Metrics {
 }
 
 #[derive(Default)]
+struct AdapterReport {
+    cases: usize,
+    baseline: Metrics,
+    adapted: Metrics,
+}
+
+#[derive(Default)]
 pub(crate) struct Report {
     imported: usize,
     git: usize,
@@ -144,6 +153,7 @@ pub(crate) struct Report {
     // Warmup cases count the baseline ranking, so both sets cover the same cases.
     trained: Metrics,
     trained_cases: usize,
+    adapter: Option<AdapterReport>,
     skips: Skips,
 }
 
@@ -171,6 +181,25 @@ impl Report {
         }
     }
 
+    fn score_adapter(
+        &mut self,
+        baseline_scores: &Scores,
+        adapted_scores: Option<&Scores>,
+        relevant: &HashSet<&[u8]>,
+    ) {
+        let adapter = self.adapter.get_or_insert_default();
+        adapter.cases += 1;
+        let baseline = rank::ranked(baseline_scores, None);
+        adapter.baseline.add(&baseline, relevant);
+        if let Some(adapted_scores) = adapted_scores {
+            adapter
+                .adapted
+                .add(&rank::ranked(adapted_scores, None), relevant);
+        } else {
+            adapter.adapted.add(&baseline, relevant);
+        }
+    }
+
     pub(crate) fn write(&self, mut out: impl Write) -> Result<()> {
         let n = self.imported + self.git;
         writeln!(out, "Scored cases: {n}")?;
@@ -179,6 +208,13 @@ impl Report {
         self.baseline.write(&mut out, "", n)?;
         writeln!(out, "Trained cases: {}", self.trained_cases)?;
         self.trained.write(&mut out, "Trained ", n)?;
+        if let Some(adapter) = &self.adapter {
+            writeln!(out, "Adapter cases: {}", adapter.cases)?;
+            adapter
+                .baseline
+                .write(&mut out, "Adapter baseline ", adapter.cases)?;
+            adapter.adapted.write(&mut out, "Adapter ", adapter.cases)?;
+        }
         writeln!(out, "Added paths: {}", self.added)?;
         self.skips.write(out)
     }
@@ -191,6 +227,8 @@ pub(crate) struct Case<'a> {
     /// The first query visited for this commit.
     pub first: bool,
     pub scores: Scores,
+    pub query_embedding: Option<Array2<f32>>,
+    pub semantic_matches: Vec<(Vec<u8>, f64)>,
     pub changes: &'a [Change],
 }
 
@@ -207,7 +245,10 @@ fn chronological(history: &Connection, head: &str) -> Result<Vec<Commit>> {
 
 /// Rank each eligible fix's queries at its first parent, oldest first unless
 /// newest_first, which also reverses the imported queries within a fix.
+/// When `enforce_cutoff` is true, imported links ignore snapshots recorded after
+/// the newest reachable commit's committer time. Returns `(skips, max_committed_at)`.
 /// The visitor can stop the walk before any older commit is read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_cases(
     repo: &Repository,
     history: &Connection,
@@ -215,11 +256,21 @@ pub(crate) fn visit_cases(
     semantic_cache: Option<SemanticCache>,
     encoder: &dyn SemanticEncoder,
     newest_first: bool,
+    enforce_cutoff: bool,
     mut visit: impl FnMut(&BenchmarkRanker, &FixLinks, Case, &mut Skips) -> Result<ControlFlow<()>>,
-) -> Result<Skips> {
+) -> Result<(Skips, i64)> {
     let commits = chronological(history, head)?;
+    let max_committed_at = commits
+        .iter()
+        .map(|commit| commit.committed_at)
+        .max()
+        .unwrap_or(0);
     let links = FixLinks::new(history, &commits)?;
-    let imports = links.resolve()?;
+    let imports = if enforce_cutoff {
+        links.resolve_before(max_committed_at.saturating_add(1))?
+    } else {
+        links.resolve()?
+    };
     let mut skips = Skips::default();
     skips.add("missing fix link", imports.missing_link);
     skips.add("ambiguous fix link", imports.ambiguous_link);
@@ -272,7 +323,7 @@ pub(crate) fn visit_cases(
                 previous
                     .as_ref()
                     .map(|(base, tip, changes)| TreeDelta { base, tip, changes });
-            let scores = ranker.at_commit(parent, commit.committed_at, query, prior_delta)?;
+            let outcome = ranker.at_commit(parent, commit.committed_at, query, prior_delta)?;
             let delta = match &changes {
                 Some(delta) => delta,
                 None => changes.insert(repo.changes(Some(parent), &commit.hash)?),
@@ -281,16 +332,18 @@ pub(crate) fn visit_cases(
                 commit: index,
                 record,
                 first: n == 0,
-                scores,
+                scores: outcome.scores,
+                query_embedding: outcome.query_embedding,
+                semantic_matches: outcome.semantic_matches,
                 changes: delta,
             };
             if visit(&ranker, &links, case, &mut skips)?.is_break() {
-                return Ok(skips);
+                return Ok((skips, max_committed_at));
             }
         }
         previous = changes.map(|delta| (parent.as_str(), commit.hash.as_str(), delta));
     }
-    Ok(skips)
+    Ok((skips, max_committed_at))
 }
 
 struct PastCase {
@@ -390,16 +443,24 @@ pub(crate) fn evaluate(
     head: &str,
     semantic_cache: Option<SemanticCache>,
     encoder: &dyn SemanticEncoder,
+    adapter_path: Option<&Path>,
 ) -> Result<Report> {
+    let bench_adapter = adapter_path
+        .map(|path| adapter::load_for_benchmark(path, encoder.model_key()))
+        .transpose()?;
     let history = db.transaction()?;
-    let mut report = Report::default();
+    let mut report = Report {
+        adapter: bench_adapter.as_ref().map(|_| AdapterReport::default()),
+        ..Report::default()
+    };
     let mut walk = WalkForward::default();
-    let skips = visit_cases(
+    let (skips, _) = visit_cases(
         repo,
         &history,
         head,
         semantic_cache,
         encoder,
+        false,
         false,
         |ranker, links, case, skips| {
             if case.first {
@@ -417,6 +478,22 @@ pub(crate) fn evaluate(
                 case.record.is_some(),
                 walk.weights(),
             );
+            if let Some(bench_adapter) = &bench_adapter
+                && let Some(cutoff) = &bench_adapter.cutoff
+                && let Some(&cutoff_idx) = links.by_hash.get(cutoff.commit.as_str())
+                && ranker.touches_contains(cutoff_idx)
+                && links.commits[case.commit].committed_at > cutoff.committed_at
+            {
+                let adapted = if let (Some(adapter), Some(query_embedding)) =
+                    (&bench_adapter.adapter, &case.query_embedding)
+                {
+                    let transformed = adapter.transform(query_embedding)?;
+                    Some(ranker.with_adapted_semantic(&case.scores, &transformed))
+                } else {
+                    None
+                };
+                report.score_adapter(&case.scores, adapted.as_ref(), &relevant);
+            }
             if let Some(training) = TrainingCase::new(&case.scores, &relevant) {
                 walk.pending.push(PastCase {
                     commit: case.commit,
