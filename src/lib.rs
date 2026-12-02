@@ -207,10 +207,13 @@ pub fn run_init<E: SemanticEncoder>(
     let background = matches!(mode, Init::Background);
     let (head, committed) = match mode {
         Init::BackgroundChild { head } => {
+            // The committed files a lookup reads from the cache: those the working tree leaves
+            // unchanged, which excludes sparse paths whose blobs a partial clone lacks.
+            let changes = repo.worktree_changes(&head)?;
             let committed = repo
                 .tree(&head)?
                 .into_iter()
-                .filter(|e| e.is_blob)
+                .filter(|e| e.is_blob && !changes.contains_key(&e.path))
                 .collect();
             (head, committed)
         }

@@ -157,8 +157,14 @@ fn init_default_runtime() -> Result<()> {
 #[cfg(not(feature = "bundled-ort"))]
 fn find_default_runtime() -> Option<PathBuf> {
     for name in ["libonnxruntime.so", "libonnxruntime.so.1"] {
-        if usable(Path::new(name)) {
-            return Some(PathBuf::from(name));
+        // As ort resolves a bare name: beside the executable when there, else the loader's search.
+        let path = env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join(name)))
+            .filter(|beside| beside.exists())
+            .unwrap_or_else(|| PathBuf::from(name));
+        if usable(&path) {
+            return Some(path);
         }
     }
 
