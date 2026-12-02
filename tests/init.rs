@@ -7,7 +7,10 @@ use std::{
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Result, bail, ensure};
@@ -241,5 +244,65 @@ fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> 
     )?;
     assert!(loaded);
     assert_eq!(err, "");
+    Ok(())
+}
+
+#[test]
+fn overlapping_cold_lookups_encode_committed_files_once() -> Result<()> {
+    let f = &history()?;
+    let repo = Repository::open(&f.repo)?;
+    let documents = AtomicUsize::new(0);
+    let contender_documents = AtomicUsize::new(0);
+    let (encoding, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let encoder = FakeEncoder::new(&documents);
+    *encoder.during.lock().unwrap() = Some(Box::new(move || {
+        encoding.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+    }));
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (first_out, first_err, loaded) = thread::scope(|scope| -> Result<_> {
+        let mut first = None;
+        let contender = scry::run_locate_command(
+            &repo,
+            &f.data_root(),
+            "w03x repaired",
+            true,
+            || bail!("the contender already passed the initial warm-up probe"),
+            || {
+                // Start the holder after the contender passes the initial probe.
+                first = Some(scope.spawn(move || locate(f, || bail!("no runtime check"), encoder)));
+                started.recv()?;
+                Ok(FakeEncoder::new(&contender_documents))
+            },
+            &mut out,
+            &mut err,
+        );
+        let _ = release.send(());
+        contender?;
+        first
+            .expect("the contender loaded the encoder")
+            .join()
+            .unwrap()
+    })?;
+    assert!(loaded);
+    assert!(first_err.is_empty(), "{first_err}");
+    assert_eq!(String::from_utf8(err)?.trim_end(), NOTICE);
+    let hits: Vec<serde_json::Value> = serde_json::from_slice(&out)?;
+    assert_eq!(hits[0]["path"], "w03x/t.txt");
+    assert!(hits.iter().all(|hit| hit["span"].is_null()), "{hits:?}");
+    assert_eq!(contender_documents.load(Ordering::SeqCst), 0);
+    assert_eq!(documents.load(Ordering::SeqCst), 25);
+
+    let (warm_out, warm_err, loaded) = locate(
+        f,
+        || bail!("the cold holder should have released the lock"),
+        FakeEncoder::new(&documents),
+    )?;
+    assert!(loaded);
+    assert!(warm_err.is_empty(), "{warm_err}");
+    assert_eq!(warm_out, first_out);
+    assert_eq!(documents.load(Ordering::SeqCst), 25);
     Ok(())
 }

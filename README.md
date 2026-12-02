@@ -53,9 +53,9 @@ Prepares a repository so lookups get the full ranking from the start.
   ```
 
 - `--background` reads history and indexes HEAD in the foreground, prints `scry: warming up in the background; log: <path>` and finishes in a background process. The log is `warmup.log` in the repository's data folder.
-- A second `init` while one runs prints `scry: a warm-up is already running for this repository` and exits.
+- If another `init` or a cold `locate` is already warming the repository, `init` prints `scry: a warm-up is already running for this repository` and exits.
 - While a warm-up runs, `scry locate` still checks that ONNX Runtime loads, then ranks by the five text and Git signals alone, without the semantic signal or the trained ranker. It prints `scry: warming up; ranked by text and Git history until it finishes` to stderr, and its output is otherwise unchanged.
-- Without `init`, the first `locate` encodes the repository itself, which takes longer.
+- Without `init`, the first `locate` encodes the repository itself, which takes longer. While it fills the cache, concurrent lookups use the same five-signal ranking and notice as during a warm-up.
 
 ### `scry locate QUERY`
 
@@ -75,7 +75,7 @@ Prepares a repository so lookups get the full ranking from the start.
 
 Prints part of one file as it is on disk. `PATH` is relative to the repository root. Pass exactly one selection. Slicing loads no model.
 
-- `--lines START-END` copies one-based, inclusive lines with their original line endings. It works on any UTF-8 file without NUL bytes.
+- `--lines START-END` copies one-based, inclusive lines with their original line endings. START must be within the file and END must be at least START. An END past the file stops at EOF. It works on any UTF-8 file without NUL bytes.
 - `--symbol SCOPE` copies the complete definition whose qualified scope matches exactly. Nested names are joined with `::` in every language, as in `Cache::refresh`. When several definitions share the scope, the command fails and lists their line ranges.
 - `--skeleton` lists every recognized declaration, nested ones included, in source order. Each line gives the line range, qualified scope, and signature separated by tabs.
 - `--symbol` and `--skeleton` need a file that Scry parses with tree-sitter.

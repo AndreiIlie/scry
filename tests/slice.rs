@@ -20,6 +20,10 @@ fn slice_reads_exact_bytes_and_lists_nested_declarations_in_order() -> Result<()
     );
     assert_eq!(slice(&["--lines", "6-6"])?, "def done(): pass");
     assert_eq!(
+        slice(&["--lines", "4-99"])?,
+        "        return '✓'\r\n\r\ndef done(): pass"
+    );
+    assert_eq!(
         slice(&["--symbol", "Café"])?,
         code.split_once("\r\n\r\n").unwrap().0
     );
@@ -35,7 +39,7 @@ fn slice_reads_exact_bytes_and_lists_nested_declarations_in_order() -> Result<()
             "6-6\tdone\tdef done():\n"
         )
     );
-    for range in ["0-1", "3-2", "6-7", "1", "a-b"] {
+    for range in ["0-1", "3-2", "7-8", "1", "a-b"] {
         assert!(slice(&["--lines", range]).is_err());
     }
     assert!(slice(&["--symbol", "missing"]).is_err());

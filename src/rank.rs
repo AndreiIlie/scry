@@ -20,6 +20,7 @@ use crate::{
         cache::{ActiveFiles, SemanticCache, encode_worktree},
         maxsim,
     },
+    warmup,
 };
 
 mod history;
@@ -147,10 +148,16 @@ impl<'a> BenchmarkRanker<'a> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum LiveRanking {
+    Lexical,
+    Semantic,
+    Coordinate,
+}
+
 /// Hold the same snapshot through refresh and scoring, including when a
 /// different worktree shares this database. Only the committed refresh persists.
-/// With `saved`, a compatible trained model replaces the equal-weight score and a
-/// compatible query adapter transforms the query.
+/// The returned flag reports fallback after another process took the warm-up lock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn live(
     repo: &Repository,
@@ -159,17 +166,9 @@ pub(crate) fn live(
     query: &str,
     root: &Path,
     encoder: &dyn SemanticEncoder,
-    saved: bool,
+    ranking: LiveRanking,
     include_spans: bool,
-) -> Result<Vec<RankedPath>> {
-    let (weights, adapter) = if saved {
-        (
-            model::load(&model::path(repo, root)?, encoder.model_key())?,
-            adapter::load(&adapter::path(repo, root)?, encoder.model_key())?,
-        )
-    } else {
-        (None, None)
-    };
+) -> Result<(Vec<RankedPath>, bool)> {
     let changes = repo.worktree_changes(head)?;
     let model = encoder.model_key().filter(|_| !query.trim().is_empty());
     let (mut scores, committed) = refreshed(repo, db, head, &changes, |files| {
@@ -185,38 +184,55 @@ pub(crate) fn live(
         overlay.commit()?; // RELEASE the rolled-back savepoint.
         Ok((scores, committed))
     })?;
-    let mut winners = BTreeMap::new();
-    if let Some(model) = model {
-        let embedding = encoder.encode_query(query)?;
-        if embedding.nrows() > 0 {
-            let query_embedding = match &adapter {
-                Some(adapter) => adapter.transform(&embedding)?,
-                None => Cow::Borrowed(&embedding),
+    let mut active = ActiveFiles::new();
+    let mut documents = None;
+    if let Some(model) = model
+        && let embedding = encoder.encode_query(query)?
+        && embedding.nrows() > 0
+    {
+        let mut cache = SemanticCache::open_at(repo, root)?;
+        let mut missing = cache.get_many(model, committed.iter(), &mut active)?;
+        let warmup = if ranking == LiveRanking::Coordinate && !missing.is_empty() {
+            let Some(warmup) = warmup::start(repo, root)? else {
+                return Ok((top_paths(&scores, None), true));
             };
-            let mut active = ActiveFiles::new();
-            let mut cache = SemanticCache::open_at(repo, root)?;
-            cache.load_committed(repo, model, encoder, committed.iter(), &mut active)?;
-            let mut files: Vec<_> = active
-                .into_iter()
-                .map(|(path, (_, chunks))| (path, chunks))
-                .collect();
-            encode_worktree(&changes, encoder, &mut files)?;
-            fuse_semantic(&mut scores, &query_embedding, &files, |path, index| {
-                if include_spans {
-                    winners.insert(path.to_vec(), index);
-                }
-            });
-        }
+            // A previous holder may have published these rows after our first read.
+            missing = cache.get_many(model, missing.into_iter(), &mut active)?;
+            Some(warmup)
+        } else {
+            None
+        };
+        documents = Some((model, embedding, cache, missing, warmup));
     }
-    let mut results: Vec<_> = ranked(&scores, weights.as_ref())
-        .into_iter()
-        .take(10)
-        .map(|(path, score)| RankedPath {
-            path: path.to_vec(),
-            score,
-            span: None,
-        })
-        .collect();
+
+    let (weights, adapter) = if ranking == LiveRanking::Lexical {
+        (None, None)
+    } else {
+        (
+            model::load(&model::path(repo, root)?, encoder.model_key())?,
+            adapter::load(&adapter::path(repo, root)?, encoder.model_key())?,
+        )
+    };
+    let mut winners = BTreeMap::new();
+    if let Some((model, embedding, mut cache, missing, warmup)) = documents {
+        let query_embedding = match &adapter {
+            Some(adapter) => adapter.transform(&embedding)?,
+            None => Cow::Borrowed(&embedding),
+        };
+        cache.encode_missing(repo, model, encoder, missing, &mut active, |_, _| Ok(()))?;
+        drop(warmup);
+        let mut files: Vec<_> = active
+            .into_iter()
+            .map(|(path, (_, chunks))| (path, chunks))
+            .collect();
+        encode_worktree(&changes, encoder, &mut files)?;
+        fuse_semantic(&mut scores, &query_embedding, &files, |path, index| {
+            if include_spans {
+                winners.insert(path.to_vec(), index);
+            }
+        });
+    }
+    let mut results = top_paths(&scores, weights.as_ref());
 
     // Reconstruct metadata only for displayed winners, using the very same source snapshot.
     let mut blob_hits = BTreeMap::new();
@@ -240,7 +256,19 @@ pub(crate) fn live(
             },
         )?;
     }
-    Ok(results)
+    Ok((results, false))
+}
+
+fn top_paths(scores: &Scores, weights: Option<&Weights>) -> Vec<RankedPath> {
+    ranked(scores, weights)
+        .into_iter()
+        .take(10)
+        .map(|(path, score)| RankedPath {
+            path: path.to_vec(),
+            score,
+            span: None,
+        })
+        .collect()
 }
 
 /// Refresh HEAD's history-match and file index as a lookup does, in one

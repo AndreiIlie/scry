@@ -29,18 +29,19 @@ pub fn run_slice(
         let end = end.parse::<usize>().context("invalid end line")?;
         ensure!(start > 0 && end >= start, "expected 1 <= START <= END");
         let mut offset = 0;
-        let mut begin = 0;
+        let mut begin = None;
         for (i, line) in text.split_inclusive('\n').enumerate() {
             if i + 1 == start {
-                begin = offset;
+                begin = Some(offset);
             }
             offset += line.len();
             if i + 1 == end {
-                out.write_all(&bytes[begin..offset])?;
-                return Ok(());
+                break;
             }
         }
-        bail!("line range {range} outside file");
+        let begin = begin.with_context(|| format!("line range {range} outside file"))?;
+        out.write_all(&bytes[begin..offset])?;
+        return Ok(());
     }
 
     let tree = parse_tree(&path.to_string_lossy(), text)

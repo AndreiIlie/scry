@@ -1,5 +1,5 @@
-//! A warm-up holds an exclusive lock on warmup.lock in the repository's data
-//! folder for its whole run. The OS releases it when its last holder exits.
+//! An explicit warm-up or a cold lookup filling the semantic cache holds an
+//! exclusive lock on warmup.lock. The OS releases it when its last holder exits.
 
 use std::{
     env,
@@ -46,7 +46,7 @@ pub(crate) fn running(repo: &Repository, data: &Path) -> Result<bool> {
     }
 }
 
-/// Take this repository's warm-up, or None while another one runs.
+/// Take this repository's warm-up without waiting for another cache fill.
 pub(crate) fn start(repo: &Repository, data: &Path) -> Result<Option<Warmup>> {
     let path = lock_path(repo, data)?;
     let file = File::options()
@@ -56,13 +56,22 @@ pub(crate) fn start(repo: &Repository, data: &Path) -> Result<Option<Warmup>> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    if held(&file, &path)? {
-        return Ok(None);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(Warmup(file))),
+            Err(TryLockError::WouldBlock) => {
+                if held(&file, &path)? {
+                    return Ok(None);
+                }
+                // A shared probe can briefly block acquisition. Retry once we release ours.
+                file.unlock()
+                    .with_context(|| format!("unlocking {}", path.display()))?;
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("locking {}", path.display()));
+            }
+        }
     }
-    // Upgrading waits only for lookups probing now, or for a warm-up that started at the same instant.
-    file.lock()
-        .with_context(|| format!("locking {}", path.display()))?;
-    Ok(Some(Warmup(file)))
 }
 
 impl Warmup {

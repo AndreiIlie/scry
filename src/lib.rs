@@ -19,6 +19,7 @@ use std::{collections::HashSet, io::Write, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use git::Repository;
+use rank::{LiveRanking, RankedPath};
 use semantic::{
     DisabledEncoder, SemanticEncoder, adapter,
     cache::{ActiveFiles, SemanticCache},
@@ -34,8 +35,8 @@ pub fn run_locate(
     run_locate_output(repo, data_dir, query, encoder, false, out)
 }
 
-/// Rank with the encoder `load_encoder` gives. While a warm-up runs, rank by text and
-/// Git history alone instead, after `check_runtime` shows ONNX Runtime still loads.
+/// Rank with the encoder `load_encoder` gives. While another process warms the
+/// cache, rank by text and Git history alone and still require ONNX Runtime.
 #[allow(clippy::too_many_arguments)]
 pub fn run_locate_command<E: SemanticEncoder>(
     repo: &Repository,
@@ -47,15 +48,34 @@ pub fn run_locate_command<E: SemanticEncoder>(
     out: impl Write,
     mut err: impl Write,
 ) -> Result<()> {
-    if warmup::running(repo, data_dir)? {
+    const NOTICE: &str = "scry: warming up; ranked by text and Git history until it finishes";
+    let paths = if warmup::running(repo, data_dir)? {
         check_runtime()?;
-        writeln!(
-            err,
-            "scry: warming up; ranked by text and Git history until it finishes"
+        writeln!(err, "{NOTICE}")?;
+        locate(
+            repo,
+            data_dir,
+            query,
+            &DisabledEncoder,
+            LiveRanking::Lexical,
+            json,
+        )?
+        .0
+    } else {
+        let (paths, contended) = locate(
+            repo,
+            data_dir,
+            query,
+            &load_encoder()?,
+            LiveRanking::Coordinate,
+            json,
         )?;
-        return locate_output(repo, data_dir, query, &DisabledEncoder, false, json, out);
-    }
-    run_locate_output(repo, data_dir, query, &load_encoder()?, json, out)
+        if contended {
+            writeln!(err, "{NOTICE}")?;
+        }
+        paths
+    };
+    write_locate(paths, json, out)
 }
 
 pub fn run_locate_output(
@@ -66,23 +86,27 @@ pub fn run_locate_output(
     json: bool,
     out: impl Write,
 ) -> Result<()> {
-    locate_output(repo, data_dir, query, encoder, true, json, out)
+    let (paths, _) = locate(repo, data_dir, query, encoder, LiveRanking::Semantic, json)?;
+    write_locate(paths, json, out)
 }
 
-/// Without `saved`, rank with equal weights and no query adapter, reading neither file.
-fn locate_output(
+fn locate(
     repo: &Repository,
     data_dir: &Path,
     query: &str,
     encoder: &dyn SemanticEncoder,
-    saved: bool,
+    ranking: LiveRanking,
     json: bool,
-    mut out: impl Write,
-) -> Result<()> {
+) -> Result<(Vec<RankedPath>, bool)> {
     let mut db = store::open_at(repo, data_dir)?;
     let head = repo.head()?;
     store::mine(&mut db, repo, &head)?;
-    let paths = rank::live(repo, &mut db, &head, query, data_dir, encoder, saved, json)?;
+    rank::live(
+        repo, &mut db, &head, query, data_dir, encoder, ranking, json,
+    )
+}
+
+fn write_locate(paths: Vec<RankedPath>, json: bool, mut out: impl Write) -> Result<()> {
     if json {
         #[derive(serde::Serialize)]
         struct Hit<'a> {

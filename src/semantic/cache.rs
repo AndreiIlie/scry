@@ -29,7 +29,7 @@ impl SemanticCache {
     }
 
     /// Keep a single read snapshot and use the exact primary key for every lookup.
-    fn get_many<'a>(
+    pub(crate) fn get_many<'a>(
         &mut self,
         model: &str,
         entries: impl Iterator<Item = &'a Entry>,
@@ -145,9 +145,21 @@ impl SemanticCache {
         encoder: &dyn SemanticEncoder,
         entries: impl Iterator<Item = &'a Entry>,
         active: &mut ActiveFiles,
-        mut progress: impl FnMut(usize, usize) -> Result<()>,
+        progress: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
         let missing = self.get_many(model, entries, active)?;
+        self.encode_missing(repo, model, encoder, missing, active, progress)
+    }
+
+    pub(crate) fn encode_missing(
+        &mut self,
+        repo: &Repository,
+        model: &str,
+        encoder: &dyn SemanticEncoder,
+        missing: Vec<&Entry>,
+        active: &mut ActiveFiles,
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
         let (total, mut done) = (missing.len(), 0);
         progress(done, total)?;
         let mut batch = DocumentBatch::new(encoder, |files| {
