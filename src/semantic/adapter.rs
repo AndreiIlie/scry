@@ -1,6 +1,7 @@
 //! Per-repository query-side residual adapter over frozen semantic vectors.
 
 use std::{
+    borrow::Cow,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -119,25 +120,17 @@ impl QueryAdapter {
         self.dim
     }
 
-    pub fn is_identity(&self) -> bool {
-        self.is_identity
-    }
-
-    pub fn validate_query_dim(&self, query: &Array2<f32>) -> Result<()> {
+    /// Apply `q' = L2Norm(q + q @ W^T + b)` row-wise to a query token matrix.
+    /// Returns `Cow::Borrowed` when the query is empty or this adapter is exact identity.
+    pub fn transform<'a>(&self, query: &'a Array2<f32>) -> Result<Cow<'a, Array2<f32>>> {
         ensure!(
             query.ncols() == self.dim,
             "adapter dimension {} does not match query dimension {}",
             self.dim,
             query.ncols()
         );
-        Ok(())
-    }
-
-    /// Apply `q' = L2Norm(q + q @ W^T + b)` row-wise to a query token matrix.
-    pub fn transform(&self, query: &Array2<f32>) -> Result<Array2<f32>> {
-        self.validate_query_dim(query)?;
         if query.nrows() == 0 || self.is_identity {
-            return Ok(query.clone());
+            return Ok(Cow::Borrowed(query));
         }
         let mut out = query.dot(&self.weight.t());
         out += query;
@@ -152,7 +145,7 @@ impl QueryAdapter {
                 }
             }
         }
-        Ok(out)
+        Ok(Cow::Owned(out))
     }
 }
 
@@ -275,9 +268,11 @@ mod tests {
 
         // Zero rows stay finite (zeros), empty matrices stay empty, dim mismatch errors.
         let zeros = Array2::<f32>::zeros((1, 48));
-        assert_eq!(identity.transform(&zeros)?, zeros);
+        assert_eq!(identity.transform(&zeros)?.as_ref(), &zeros);
         let empty = Array2::<f32>::zeros((0, 48));
-        assert_eq!(identity.transform(&empty)?.shape(), &[0, 48]);
+        let empty_out = identity.transform(&empty)?;
+        assert!(matches!(empty_out, Cow::Borrowed(_)));
+        assert_eq!(empty_out.shape(), &[0, 48]);
         assert!(identity.transform(&Array2::<f32>::zeros((1, 4))).is_err());
 
         // Non-trivial 48x48 residual: rotate coordinate 0 into coordinate 1 and add bias on 2.
@@ -306,27 +301,27 @@ mod tests {
 
         // Epoch-0 exact identity (zero weights/bias, l2_normalize: false) short-circuits without
         // arithmetic or renormalization, preserving both rounding-sensitive values and -0.0 bits.
-        assert!(!identity.is_identity());
         let mut exact_identity_json = zero_adapter_json("m1", 48, false);
         exact_identity_json["l2_normalize"] = json!(false);
         fs::write(&file, exact_identity_json.to_string())?;
         let exact_identity = load(&file, Some("m1"))?.unwrap();
-        assert!(exact_identity.is_identity());
         let mut half_sqrt = Array2::<f32>::zeros((1, 48));
         half_sqrt[[0, 0]] = 0.70710677;
         half_sqrt[[0, 1]] = 0.70710677;
         half_sqrt[[0, 2]] = -0.0_f32;
-        // Normalizing zero-weight adapter alters 0.70710677 and drops the -0.0 sign bit.
+        // Normalizing zero-weight adapter returns Owned, alters 0.70710677, and drops -0.0 sign bit.
         let normalized = identity.transform(&half_sqrt)?;
+        assert!(matches!(normalized, Cow::Owned(_)));
         assert_ne!(normalized[[0, 0]].to_bits(), half_sqrt[[0, 0]].to_bits());
         assert_ne!(normalized[[0, 2]].to_bits(), half_sqrt[[0, 2]].to_bits());
-        // Exact-identity adapter preserves every bit, including -0.0 (which 0.0 + (-0.0) would flip).
+        // Exact-identity adapter returns Borrowed and preserves every bit, including -0.0.
         let unchanged = exact_identity.transform(&half_sqrt)?;
+        assert!(matches!(unchanged, Cow::Borrowed(_)));
         for (a, b) in unchanged.iter().zip(half_sqrt.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
 
-        // l2_normalize: false with non-zero weights skips normalization and is not identity.
+        // l2_normalize: false with non-zero weights skips normalization and returns Owned.
         let raw_payload = json!({
             "schema_version": 1,
             "model_key": "m1",
@@ -337,8 +332,10 @@ mod tests {
         });
         fs::write(&file, raw_payload.to_string())?;
         let raw = load(&file, Some("m1"))?.unwrap();
-        assert!(!raw.is_identity());
-        assert_eq!(raw.transform(&array![[2.0, 3.0]])?, array![[4.5, 2.0]]);
+        let raw_input = array![[2.0, 3.0]];
+        let raw_out = raw.transform(&raw_input)?;
+        assert!(matches!(raw_out, Cow::Owned(_)));
+        assert_eq!(raw_out.as_ref(), &array![[4.5, 2.0]]);
         Ok(())
     }
 

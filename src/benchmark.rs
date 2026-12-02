@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     io::Write,
     ops::ControlFlow,
@@ -556,12 +557,11 @@ pub(crate) fn evaluate(
                 let adapted = if let (Some(adapter), Some(query_embedding)) =
                     (&bench_adapter.adapter, &case.query_embedding)
                 {
-                    if adapter.is_identity() {
-                        adapter.validate_query_dim(query_embedding)?;
-                        None
-                    } else {
-                        let transformed = adapter.transform(query_embedding)?;
-                        Some(ranker.with_adapted_semantic(&case.scores, &transformed))
+                    match adapter.transform(query_embedding)? {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(transformed) => {
+                            Some(ranker.with_adapted_semantic(&case.scores, &transformed))
+                        }
                     }
                 } else {
                     None

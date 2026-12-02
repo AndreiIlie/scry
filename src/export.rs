@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub const DATASET_SCHEMA_VERSION: u64 = 1;
+const VECTORS_FILENAME: &str = "vectors.bin";
 const MANIFEST_FILENAME: &str = "manifest.json";
 
 #[derive(Serialize)]
@@ -64,7 +65,7 @@ struct Manifest {
     cutoff_commit: String,
     cutoff_committed_at: i64,
     default_adapter_path: String,
-    vectors_file: String,
+    vectors_file: &'static str,
     vectors_sha256: String,
     files: Vec<ManifestFile>,
     cases: Vec<ManifestCase>,
@@ -209,23 +210,6 @@ fn refresh_semantic_tree(
 
     *current_tree = Some(parent.to_owned());
     Ok(())
-}
-
-fn remove_superseded_vectors(output_dir: &Path, keep_filename: &str) {
-    let Ok(entries) = fs::read_dir(output_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let is_stale = name != keep_filename
-            && (name == "vectors.bin" || (name.starts_with("vectors-") && name.ends_with(".bin")));
-        if is_stale {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -434,18 +418,12 @@ pub(crate) fn export(
 
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating export directory {}", output_dir.display()))?;
-    // Serialize publication into output_dir so concurrent exports never interleave manifest
-    // replacement and stale-vector cleanup.
-    let _publish_lock = store::lock_directory(output_dir, &output_dir.join(".export.lock"))?;
 
     let mut manifest_files = Vec::with_capacity(unique_files.len());
     let mut manifest_cases = Vec::with_capacity(collected.len());
     let mut vectors_sha256 = String::new();
-    let mut vectors_filename = String::new();
 
-    // Write immutable content-addressed vectors first so any interruption before manifest
-    // replacement leaves the prior manifest and its vectors intact and readable.
-    store::write_atomic_in(output_dir, "vectors", |file| {
+    store::write_atomic(&output_dir.join(VECTORS_FILENAME), |file| {
         let mut writer = HashingWriter::new(BufWriter::new(file));
         let mut offset: u64 = 0;
 
@@ -513,8 +491,7 @@ pub(crate) fn export(
         }
 
         vectors_sha256 = writer.finish()?;
-        vectors_filename = format!("vectors-{vectors_sha256}.bin");
-        Ok(output_dir.join(&vectors_filename))
+        Ok(())
     })?;
 
     let manifest = Manifest {
@@ -525,7 +502,7 @@ pub(crate) fn export(
         cutoff_commit: target.to_owned(),
         cutoff_committed_at,
         default_adapter_path: default_adapter_path.to_string_lossy().into_owned(),
-        vectors_file: vectors_filename.clone(),
+        vectors_file: VECTORS_FILENAME,
         vectors_sha256,
         files: manifest_files,
         cases: manifest_cases,
@@ -535,7 +512,6 @@ pub(crate) fn export(
         file.write_all(&manifest_json)?;
         Ok(())
     })?;
-    remove_superseded_vectors(output_dir, &vectors_filename);
 
     Ok(ExportReport {
         cases: manifest.cases.len(),

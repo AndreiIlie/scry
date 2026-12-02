@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -192,15 +193,12 @@ pub(crate) fn live(
     files.commit()?;
     tx.commit()?;
     if let Some(model) = model {
-        let mut embedding = encoder.encode_query(query)?;
+        let embedding = encoder.encode_query(query)?;
         if embedding.nrows() > 0 {
-            if let Some(adapter) = &adapter {
-                if adapter.is_identity() {
-                    adapter.validate_query_dim(&embedding)?;
-                } else {
-                    embedding = adapter.transform(&embedding)?;
-                }
-            }
+            let query_embedding = match &adapter {
+                Some(adapter) => adapter.transform(&embedding)?,
+                None => Cow::Borrowed(&embedding),
+            };
             let mut active = ActiveFiles::new();
             let mut cache = SemanticCache::open_at(repo, root)?;
             cache.load_committed(repo, model, encoder, committed.iter(), &mut active)?;
@@ -209,7 +207,7 @@ pub(crate) fn live(
                 .map(|(path, (_, chunks))| (path, chunks))
                 .collect();
             encode_worktree(changes, encoder, &mut files)?;
-            fuse_semantic(&mut scores, &embedding, &files);
+            fuse_semantic(&mut scores, &query_embedding, &files);
         }
     }
     Ok(ranked(&scores, weights.as_ref())

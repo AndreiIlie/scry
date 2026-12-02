@@ -2,10 +2,10 @@
 """Train a per-repository 48x48 residual query adapter for scry.
 
 Reads a strictly fix~1 dataset exported by `scry export-adapter` (`manifest.json`
-and its content-addressed binary vectors file), trains a zero-initialized residual
-query transform on CUDA (with automatic CPU fallback) using multi-positive InfoNCE
-over exact file-level MaxSim and chronological validation early stopping, and writes
-`adapter.json` atomically.
+and `vectors.bin`), trains a zero-initialized residual query transform on CUDA
+(with automatic CPU fallback) using multi-positive InfoNCE over exact file-level
+MaxSim and chronological validation early stopping, and writes `adapter.json`
+atomically.
 """
 
 from __future__ import annotations
@@ -372,7 +372,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "dataset_dir",
         type=Path,
-        help="Directory exported by `scry export-adapter` (containing manifest.json and its vectors file).",
+        help="Directory exported by `scry export-adapter` (containing manifest.json and vectors.bin).",
     )
     parser.add_argument(
         "--output",
