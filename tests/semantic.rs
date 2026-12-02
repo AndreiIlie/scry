@@ -515,7 +515,7 @@ fn both_ranking_commands_report_the_missing_cpu_runtime_before_model_download() 
     let import = f.home.join("empty.jsonl");
     fs::write(&import, "")?;
     f.scry(&f.repo, &["import", import.to_str().unwrap()])?;
-    for args in [&["benchmark"][..], &["locate", "query"]] {
+    for args in [&["benchmark"][..], &["locate", "query"], &["train"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_scry"))
             .env("HOME", &f.home)
             .env("HF_HOME", &hf)

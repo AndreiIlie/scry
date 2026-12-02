@@ -91,6 +91,8 @@ pub fn import(db: &mut Connection, file: &Path) -> Result<()> {
 pub struct ImportedCases {
     /// Valid pre-fix queries grouped by fixing hash, in (kind, id) order within each fix.
     pub by_fix: BTreeMap<String, Vec<String>>,
+    /// The record index of each query in by_fix, in the same order.
+    pub records: BTreeMap<String, Vec<usize>>,
     pub missing_link: usize,
     pub ambiguous_link: usize,
     pub missing_pre_fix_text: usize,
@@ -152,6 +154,12 @@ pub(crate) enum Resolution {
     Ambiguous,
     Blank,
     Linked(usize, String),
+}
+
+enum Link {
+    Missing,
+    Ambiguous,
+    Fix(usize),
 }
 
 pub(crate) const LATEST_WORDING: &str =
@@ -274,15 +282,21 @@ impl<'a> FixLinks<'a> {
         changed
     }
 
-    pub fn resolve_record(
+    /// Whether this record links to this commit with the snapshots before the cutoff.
+    pub fn links_to(
         &self,
         index: usize,
+        commit: usize,
         before: i64,
         reachable: impl Fn(usize) -> bool,
-    ) -> Result<Resolution> {
+    ) -> bool {
+        matches!(self.link(index, before, reachable), Link::Fix(c) if c == commit)
+    }
+
+    fn link(&self, index: usize, before: i64, reachable: impl Fn(usize) -> bool) -> Link {
         let record = &self.records[index];
         if record.first >= before {
-            return Ok(Resolution::Missing);
+            return Link::Missing;
         }
         let mut fixes: HashSet<_> = record
             .explicit
@@ -297,15 +311,28 @@ impl<'a> FixLinks<'a> {
                     .filter_map(|&(c, until)| (before <= until && reachable(c)).then_some(c)),
             );
             if !fixes.is_empty() && record.ambiguous_after < before {
-                return Ok(Resolution::Ambiguous);
+                return Link::Ambiguous;
             }
         }
-        let Some(&fix) = fixes.iter().next() else {
-            return Ok(Resolution::Missing);
-        };
-        if fixes.len() > 1 {
-            return Ok(Resolution::Ambiguous);
+        match fixes.iter().next() {
+            None => Link::Missing,
+            Some(_) if fixes.len() > 1 => Link::Ambiguous,
+            Some(&fix) => Link::Fix(fix),
         }
+    }
+
+    pub fn resolve_record(
+        &self,
+        index: usize,
+        before: i64,
+        reachable: impl Fn(usize) -> bool,
+    ) -> Result<Resolution> {
+        let fix = match self.link(index, before, reachable) {
+            Link::Missing => return Ok(Resolution::Missing),
+            Link::Ambiguous => return Ok(Resolution::Ambiguous),
+            Link::Fix(fix) => fix,
+        };
+        let record = &self.records[index];
         let cutoff = before.min(self.commits[fix].committed_at);
         let text = self
             .db
@@ -329,11 +356,11 @@ impl<'a> FixLinks<'a> {
                 Resolution::Missing => cases.missing_link += 1,
                 Resolution::Ambiguous => cases.ambiguous_link += 1,
                 Resolution::Blank => cases.missing_pre_fix_text += 1,
-                Resolution::Linked(c, text) => cases
-                    .by_fix
-                    .entry(self.commits[c].hash.clone())
-                    .or_default()
-                    .push(text),
+                Resolution::Linked(c, text) => {
+                    let hash = &self.commits[c].hash;
+                    cases.by_fix.entry(hash.clone()).or_default().push(text);
+                    cases.records.entry(hash.clone()).or_default().push(r);
+                }
             }
         }
         Ok(cases)

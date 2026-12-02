@@ -21,8 +21,10 @@ use crate::{
 };
 
 mod history;
+pub(crate) mod model;
 mod touches;
 use history::ChangeHistory;
+use model::{BM25, COCHANGE, HISTORY, PATH, RECENCY, SEMANTIC, Signals, Weights};
 use touches::TouchHistory;
 
 #[derive(Debug, PartialEq)]
@@ -65,6 +67,11 @@ impl<'a> BenchmarkRanker<'a> {
         })
     }
 
+    /// Whether this commit is reachable from the revision last ranked.
+    pub fn touches_contains(&self, index: usize) -> bool {
+        self.touches.contains(index)
+    }
+
     /// The optional delta can come from scoring the previous fix. Refresh
     /// checks both endpoints before using it to index the requested parent.
     pub fn at_commit(
@@ -73,7 +80,7 @@ impl<'a> BenchmarkRanker<'a> {
         fix_time: i64,
         query: &str,
         delta: Option<TreeDelta<'_>>,
-    ) -> Result<Vec<RankedPath>> {
+    ) -> Result<Scores> {
         let tx = self.index.transaction()?;
         let refresh = index::refresh(&tx, self.repo, revision, delta, None)?;
         if let index::Refresh::Applied { reset, changes } = refresh
@@ -120,12 +127,13 @@ impl<'a> BenchmarkRanker<'a> {
                 fuse_semantic(&mut scores, &embedding, &files);
             }
         }
-        Ok(ranked(scores))
+        Ok(scores)
     }
 }
 
 /// Hold the same snapshot through refresh and scoring, including when a
 /// different worktree shares this database. Only the committed refresh persists.
+/// A compatible trained model replaces the equal-weight score.
 pub(crate) fn live(
     repo: &Repository,
     db: &mut Connection,
@@ -134,6 +142,7 @@ pub(crate) fn live(
     root: &Path,
     encoder: &dyn SemanticEncoder,
 ) -> Result<Vec<RankedPath>> {
+    let weights = model::load(&model::path(repo, root)?, encoder.model_key())?;
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     history::refresh_live(&tx, head)?;
     index::create_schema(&tx)?;
@@ -182,18 +191,102 @@ pub(crate) fn live(
             fuse_semantic(&mut scores, &embedding, &files);
         }
     }
-    Ok(ranked(scores))
+    Ok(ranked(&scores, weights.as_ref())
+        .into_iter()
+        .map(|(path, score)| RankedPath {
+            path: path.to_vec(),
+            score,
+        })
+        .collect())
 }
 
-type Scores = BTreeMap<Vec<u8>, [f64; 6]>;
+pub(crate) type Scores = BTreeMap<Vec<u8>, Signals>;
 type PathTouch = (Vec<u8>, i64, i64); // Path, latest timestamp, and commits shared with the seed.
 
 fn fuse_semantic(scores: &mut Scores, query: &Array2<f32>, files: &[(Vec<u8>, Arc<FileChunks>)]) {
+    let matches = maxsim::score_files(&query.view(), files);
+    let finite = || matches.iter().map(|(_, v)| *v).filter(|v| v.is_finite());
+    let low = finite().fold(f64::INFINITY, f64::min);
+    let high = finite().fold(f64::NEG_INFINITY, f64::max);
+    let strength = |&v: &f64| {
+        if v == f64::INFINITY {
+            1.0
+        } else if !v.is_finite() {
+            0.0
+        } else if high > low {
+            (v - low) / (high - low)
+        } else {
+            1.0
+        }
+    };
+    fuse(scores, SEMANTIC, matches, |a, b| b.total_cmp(a), strength);
+}
+
+fn share(value: f64, top: f64) -> f64 {
+    if top > 0.0 { value / top } else { 1.0 }
+}
+
+fn fuse_bm25(scores: &mut Scores, matches: Vec<(Vec<u8>, f64)>) {
+    // SQLite's best BM25 match has the lowest value.
+    let strength = |bm25: &f64| (-bm25).max(0.0);
+    let top = matches.iter().map(|(_, v)| strength(v)).fold(0.0, f64::max);
+    fuse(scores, BM25, matches, f64::total_cmp, |v| {
+        share(strength(v), top)
+    });
+}
+
+fn fuse_history(scores: &mut Scores, matches: Vec<(Vec<u8>, f64)>) {
+    let top = matches.iter().map(|(_, v)| v.max(0.0)).fold(0.0, f64::max);
     fuse(
         scores,
-        5,
-        maxsim::score_files(&query.view(), files),
+        HISTORY,
+        matches,
         |a, b| b.total_cmp(a),
+        |v| share(v.max(0.0), top),
+    );
+}
+
+/// Full paths, then basenames, then the number of shared terms.
+fn fuse_path(scores: &mut Scores, matches: Vec<(Vec<u8>, (u8, usize))>) {
+    fuse(
+        scores,
+        PATH,
+        matches,
+        |a, b| b.cmp(a),
+        |&(tier, shared)| match tier {
+            3 => 1.0,
+            2 => 2.0 / 3.0,
+            _ => shared as f64 / (shared as f64 + 1.0) / 3.0,
+        },
+    );
+}
+
+fn fuse_recency(scores: &mut Scores, touches: Vec<(Vec<u8>, i64)>) {
+    let times = || touches.iter().map(|(_, at)| i128::from(*at));
+    let (first, last) = (times().min().unwrap_or(0), times().max().unwrap_or(0));
+    fuse(
+        scores,
+        RECENCY,
+        touches,
+        |a, b| b.cmp(a),
+        |&at| {
+            if last > first {
+                (i128::from(at) - first) as f64 / (last - first) as f64
+            } else {
+                1.0
+            }
+        },
+    );
+}
+
+fn fuse_cochange(scores: &mut Scores, shared: Vec<(Vec<u8>, i64)>) {
+    let top = shared.iter().map(|(_, n)| *n).max().unwrap_or(0) as f64;
+    fuse(
+        scores,
+        COCHANGE,
+        shared,
+        |a, b| b.cmp(a),
+        |&n| share(n as f64, top),
     );
 }
 
@@ -203,6 +296,7 @@ fn fuse<T>(
     slot: usize,
     mut signal: Vec<(Vec<u8>, T)>,
     order: impl Fn(&T, &T) -> Ordering,
+    strength: impl Fn(&T) -> f64,
 ) {
     signal.sort_unstable_by(|(_, a), (_, b)| order(a, b));
     let mut rank = 1;
@@ -210,7 +304,9 @@ fn fuse<T>(
         if i > 0 && !order(value, &signal[i - 1].1).is_eq() {
             rank = i + 1;
         }
-        scores.get_mut(path).expect("signal path in corpus")[slot] = 1.0 / (60.0 + rank as f64);
+        let signals = scores.get_mut(path).expect("signal path in corpus");
+        signals.rank[slot] = rank;
+        signals.strength[slot] = strength(value);
     }
 }
 
@@ -280,7 +376,7 @@ fn lexical_scores(index_db: &Connection, text: &str, scope: HistoryScope) -> Res
     };
     let mut scores: Scores = index_db
         .prepare("SELECT path FROM files")?
-        .query_map([], |row| Ok((row.get(0)?, [0.0; 6])))?
+        .query_map([], |row| Ok((row.get(0)?, Signals::default())))?
         .collect::<rusqlite::Result<_>>()?;
 
     if !query.terms.is_empty() {
@@ -299,8 +395,7 @@ fn lexical_scores(index_db: &Connection, text: &str, scope: HistoryScope) -> Res
                 Ok((row.get(0)?, row.get::<_, f64>(1)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        // SQLite's best BM25 match has the lowest value.
-        fuse(&mut scores, 0, matches, f64::total_cmp);
+        fuse_bm25(&mut scores, matches);
         let historical = match &scope {
             HistoryScope::Live(_) => history::live_scores(index_db, &expression)?,
             HistoryScope::Benchmark(touches) => {
@@ -310,17 +405,17 @@ fn lexical_scores(index_db: &Connection, text: &str, scope: HistoryScope) -> Res
         .into_iter()
         .filter(|(path, _)| scores.contains_key(path))
         .collect();
-        fuse(&mut scores, 4, historical, |a, b| b.total_cmp(a));
+        fuse_history(&mut scores, historical);
     }
     let path_matches = scores
         .keys()
         .filter_map(|path| query.path_match(path).map(|value| (path.clone(), value)))
         .collect();
-    fuse(&mut scores, 1, path_matches, |a, b| b.cmp(a));
+    fuse_path(&mut scores, path_matches);
 
     let seed = scores
         .iter()
-        .map(|(path, votes)| (path, votes[0] + votes[1]))
+        .map(|(path, signals)| (path, signals.vote(BM25) + signals.vote(PATH)))
         .filter(|(_, score)| *score > 0.0)
         .max_by(|(pa, a), (pb, b)| a.total_cmp(b).then_with(|| pb.cmp(pa)))
         .map(|(path, _)| path);
@@ -339,29 +434,22 @@ fn lexical_scores(index_db: &Connection, text: &str, scope: HistoryScope) -> Res
             recency.push((path, latest));
         }
     }
-    fuse(&mut scores, 2, recency, |a, b| b.cmp(a));
-    fuse(&mut scores, 3, cochange, |a, b| b.cmp(a));
+    fuse_recency(&mut scores, recency);
+    fuse_cochange(&mut scores, cochange);
 
     Ok(scores)
 }
 
-fn ranked(scores: Scores) -> Vec<RankedPath> {
+/// Descending score with ties by path: the trained model's when given, else equal weights.
+pub(crate) fn ranked<'a>(scores: &'a Scores, weights: Option<&Weights>) -> Vec<(&'a [u8], f64)> {
     let mut ranked: Vec<_> = scores
-        .into_iter()
-        .map(|(path, mut votes)| {
-            // Sum identical contributions in the same order, whatever their signal.
-            votes.sort_unstable_by(f64::total_cmp);
-            RankedPath {
-                path,
-                score: votes.iter().sum(),
-            }
+        .iter()
+        .map(|(path, signals)| {
+            let score = weights.map_or_else(|| signals.baseline(), |w| signals.score(w));
+            (path.as_slice(), score)
         })
         .collect();
-    ranked.sort_unstable_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     ranked
 }
 
