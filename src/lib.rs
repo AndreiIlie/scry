@@ -15,7 +15,7 @@ mod train;
 mod warmup;
 pub use warmup::BACKGROUND_CHILD_FLAG;
 
-use std::{io::Write, path::Path};
+use std::{collections::HashSet, io::Write, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use git::Repository;
@@ -207,13 +207,24 @@ pub fn run_init<E: SemanticEncoder>(
     let background = matches!(mode, Init::Background);
     let (head, committed) = match mode {
         Init::BackgroundChild { head } => {
-            // The committed files a lookup reads from the cache: those the working tree leaves
-            // unchanged, which excludes sparse paths whose blobs a partial clone lacks.
+            // HEAD's blobs as index_head lists them: all but those Git lacks, which only
+            // a changed or sparse path of the working tree may be.
             let changes = repo.worktree_changes(&head)?;
-            let committed = repo
-                .tree(&head)?
+            let tree = repo.tree(&head)?;
+            let mut missing = HashSet::new();
+            repo.read_blobs(
+                tree.iter()
+                    .filter(|e| e.is_blob && changes.contains_key(&e.path)),
+                |entry, bytes| {
+                    if bytes.is_none() {
+                        missing.insert(entry.path.clone());
+                    }
+                    Ok(())
+                },
+            )?;
+            let committed = tree
                 .into_iter()
-                .filter(|e| e.is_blob && !changes.contains_key(&e.path))
+                .filter(|e| e.is_blob && !missing.contains(&e.path))
                 .collect();
             (head, committed)
         }
