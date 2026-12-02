@@ -102,6 +102,17 @@ fn symbols_skip_type_references_keep_attributes_and_stay_on_one_row() -> Result<
         ".card,\n.panel { color: red; }"
     );
 
+    f.write("config.json", br#"{"one space": 1, "one  space": 2}"#)?;
+    assert_eq!(
+        slice("config.json", &["--symbol", "one  space"])?,
+        r#""one  space": 2"#
+    );
+    f.write("cache.ts", br#"function refresh(mode: "fast  path") {}"#)?;
+    assert_eq!(
+        slice("cache.ts", &["--skeleton"])?,
+        "1-1\trefresh\tfunction refresh(mode: \"fast  path\")\n"
+    );
+
     let large = format!("{}fn refresh() {{}}\n", "// generated\n".repeat(41_000));
     f.write("large.rs", large.as_bytes())?;
     assert_eq!(

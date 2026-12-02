@@ -45,11 +45,15 @@ pub fn run_slice(
 
     let tree = parse_tree(&path.to_string_lossy(), text)
         .context("no syntax tree available for this file")?;
+    let attached = symbol::attached_attributes(&tree);
     let mut matches = Vec::new();
     symbol::visit(&tree, text, |node, scope| {
+        if !symbol::declares(node) {
+            return Ok(());
+        }
         match selection {
             Slice::Skeleton => {
-                let def = symbol::definition(node, text);
+                let def = symbol::definition(node, text, &attached);
                 writeln!(
                     out,
                     "{}-{}\t{}\t{}",
@@ -60,7 +64,7 @@ pub fn run_slice(
                 )?;
             }
             Slice::Symbol(target) if scope == target => {
-                matches.push(symbol::definition(node, text))
+                matches.push(symbol::definition(node, text, &attached))
             }
             _ => (),
         }

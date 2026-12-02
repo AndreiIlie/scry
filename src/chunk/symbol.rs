@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use anyhow::Result;
 use tree_sitter::{Node, Tree};
@@ -22,13 +22,15 @@ pub(crate) fn visit<'tree>(
             scope.truncate(parent_len);
         }
         let mut restore = scope.len();
-        let name = scope_name(node, text).filter(|_| declares(node));
-        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        if let Some(name) = scope_name(node, text).filter(|name| !name.is_empty()) {
             if !scope.is_empty() {
                 scope.push_str("::");
             }
-            // Skeleton rows keep each field on one line.
-            scope.push_str(&name.split_whitespace().collect::<Vec<_>>().join(" "));
+            if name.contains(['\t', '\n', '\r']) {
+                scope.push_str(&one_line(name));
+            } else {
+                scope.push_str(name);
+            }
             emit(node, &scope)?;
             if namespace {
                 restore = scope.len();
@@ -52,8 +54,18 @@ pub(crate) fn visit<'tree>(
     }
 }
 
+/// Skeleton rows keep each field on one line without tabs.
+fn one_line(text: &str) -> String {
+    text.split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('\t', " ")
+}
+
 /// A C or C++ type specifier without a body only names a type declared elsewhere.
-fn declares(node: Node<'_>) -> bool {
+pub(crate) fn declares(node: Node<'_>) -> bool {
     !matches!(
         node.kind(),
         "struct_specifier" | "class_specifier" | "enum_specifier" | "union_specifier"
@@ -88,29 +100,37 @@ pub(crate) struct Definition {
     pub last_line: usize,
 }
 
-/// The first Rust attribute attached to `item`, even across comments between them.
-fn attached_attribute(item: Node<'_>) -> Option<Node<'_>> {
-    let parent = item.parent()?;
-    let mut first = None;
-    // One forward pass: stepping back sibling by sibling rescans the parent each time.
-    for sibling in parent.named_children(&mut parent.walk()) {
-        if sibling.id() == item.id() {
-            return first;
-        }
-        match sibling.kind() {
-            "attribute_item" => {
-                first.get_or_insert(sibling);
+/// Map each item to the first Rust attribute attached to it, even across comments, in one pass.
+pub(crate) fn attached_attributes(tree: &Tree) -> HashMap<usize, Node<'_>> {
+    let mut attached = HashMap::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut first = None;
+        for child in node.named_children(&mut node.walk()) {
+            stack.push(child);
+            match child.kind() {
+                "attribute_item" => {
+                    first.get_or_insert(child);
+                }
+                "line_comment" | "block_comment" => {}
+                _ => {
+                    if let Some(attribute) = first.take() {
+                        attached.insert(child.id(), attribute);
+                    }
+                }
             }
-            "line_comment" | "block_comment" => {}
-            _ => first = None,
         }
     }
-    None
+    attached
 }
 
-pub(crate) fn definition(node: Node<'_>, text: &str) -> Definition {
+pub(crate) fn definition(
+    node: Node<'_>,
+    text: &str,
+    attached: &HashMap<usize, Node<'_>>,
+) -> Definition {
     let outer = declaration(node);
-    let first = attached_attribute(outer).unwrap_or(outer);
+    let first = attached.get(&outer.id()).copied().unwrap_or(outer);
     let start = first.start_byte();
     let line_start = start - first.start_position().column;
     let start = if text[line_start..start].trim().is_empty() {
@@ -167,8 +187,5 @@ pub(crate) fn signature(node: Node<'_>, text: &str) -> String {
             .map(|body| body.start_byte()),
     }
     .unwrap_or(node.end_byte());
-    text[outer.start_byte()..end]
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    one_line(&text[outer.start_byte()..end])
 }
