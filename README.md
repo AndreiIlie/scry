@@ -68,6 +68,7 @@ Prepares a repository so lookups get the full ranking from the start.
 
   - `span` is the chunk that gave the file its semantic score: `location` (`path:start-end`), one-based inclusive `start_line` and `end_line`, and the enclosing declaration's qualified `scope` and `signature`.
   - `scope` and `signature` are `null` for plain-text chunks and code outside any declaration. `span` is `null` when no chunk scored, such as for a binary file.
+  - While a warm-up ranks without the semantic signal, `span` is the first chunk whose lines hold the most distinct query words, matched as whole words regardless of case. It is `null` when no line holds one.
   - A path that is not valid UTF-8 is decoded lossily in `path`, with its raw bytes as a byte array in `path_bytes`.
 - Lookups include tracked edits and deletions and untracked files that Git doesn't ignore. The committed index refreshes when HEAD changes.
 

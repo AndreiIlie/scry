@@ -367,6 +367,43 @@ pub(crate) fn winning_span(path: &[u8], bytes: &[u8], winner: usize) -> anyhow::
         },
     );
     let (range, owner) = found.context("winning chunk missing from scored source")?;
+    chunk_span(&path, text, tree, range, owner)
+}
+
+/// The span of the first chunk whose source holds the most `matches`, if any holds one.
+pub(crate) fn best_span(
+    path: &[u8],
+    bytes: &[u8],
+    mut matches: impl FnMut(&str) -> usize,
+) -> anyhow::Result<Option<SourceSpan>> {
+    let Some(text) = crate::index::text(bytes) else {
+        return Ok(None);
+    };
+    let path = String::from_utf8_lossy(path);
+    let tree = syntax_tree(&path, text);
+    let mut best = None;
+    visit_chunks(
+        suffix(&path, 120),
+        text,
+        tree.as_ref(),
+        &mut |range, scope| {
+            let count = matches(&text[range.clone()]);
+            if count > best.as_ref().map_or(0, |(top, _, _)| *top) {
+                best = Some((count, range, scope.node));
+            }
+        },
+    );
+    best.map(|(_, range, owner)| chunk_span(&path, text, tree, range, owner))
+        .transpose()
+}
+
+fn chunk_span(
+    path: &str,
+    text: &str,
+    tree: Option<Tree>,
+    range: Range<usize>,
+    owner: Option<usize>,
+) -> anyhow::Result<SourceSpan> {
     // Separators between declarations can start on the previous declaration's last line.
     let body = &text[range.clone()];
     let first = range.start + body.len() - body.trim_start().len();
@@ -512,6 +549,28 @@ mod tests {
         let plain = chunk_file(b"large.rs", large.as_bytes());
         assert!(plain.iter().all(|c| c.starts_with("File: large.rs\n\n")));
         assert_eq!(bodies(&plain), large);
+    }
+
+    #[test]
+    fn best_span_takes_the_first_chunk_with_the_most_matches() {
+        let code = "fn alpha() { cache(); }\n\nfn beta() { cache(); refresh(); }\n\nfn gamma() { refresh(); cache(); }\n";
+        let terms = |source: &str| {
+            ["cache", "refresh"]
+                .iter()
+                .filter(|t| source.contains(*t))
+                .count()
+        };
+        assert_eq!(
+            best_span(b"code.rs", code.as_bytes(), terms).unwrap(),
+            Some(SourceSpan {
+                location: "code.rs:3-3".to_owned(),
+                start_line: 3,
+                end_line: 3,
+                scope: Some("beta".to_owned()),
+                signature: Some("fn beta()".to_owned()),
+            })
+        );
+        assert_eq!(best_span(b"code.rs", code.as_bytes(), |_| 0).unwrap(), None);
     }
 
     #[test]

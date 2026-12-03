@@ -11,7 +11,7 @@ use ndarray::Array2;
 use rusqlite::{Connection, Savepoint, TransactionBehavior, params};
 
 use crate::{
-    chunk::{SourceSpan, winning_span},
+    chunk::{SourceSpan, best_span, winning_span},
     git::{Entry, Repository, TreeDelta, WorktreeChanges},
     history::FixLinks,
     index,
@@ -177,7 +177,7 @@ pub(crate) fn live(
         let scores = lexical_scores(&overlay, query, HistoryScope::Live(head))?;
         // Overlay rows have a NULL blob; deleted and sparse omitted paths have no row.
         let mut committed = Vec::new();
-        if model.is_some() {
+        if model.is_some() || (include_spans && ranking == LiveRanking::Lexical) {
             committed = committed_files(&overlay)?;
         }
         overlay.rollback()?;
@@ -194,7 +194,11 @@ pub(crate) fn live(
         let mut missing = cache.get_many(model, committed.iter(), &mut active)?;
         let warmup = if ranking == LiveRanking::Coordinate && !missing.is_empty() {
             let Some(warmup) = warmup::start(repo, root)? else {
-                return Ok((top_paths(&scores, None), true));
+                let mut results = top_paths(&scores, None);
+                if include_spans {
+                    lexical_spans(repo, &changes, &committed, query, &mut results)?;
+                }
+                return Ok((results, true));
             };
             // A previous holder may have published these rows after our first read.
             missing = cache.get_many(model, missing.into_iter(), &mut active)?;
@@ -233,15 +237,72 @@ pub(crate) fn live(
         });
     }
     let mut results = top_paths(&scores, weights.as_ref());
+    if ranking == LiveRanking::Lexical {
+        if include_spans {
+            lexical_spans(repo, &changes, &committed, query, &mut results)?;
+        }
+    } else {
+        // Reconstruct metadata only for displayed winners.
+        set_spans(
+            repo,
+            &changes,
+            &committed,
+            &mut results,
+            |path| winners.contains_key(path),
+            |path, bytes| winning_span(path, bytes, winners[path]).map(Some),
+        )?;
+    }
+    Ok((results, false))
+}
 
-    // Reconstruct metadata only for displayed winners, using the very same source snapshot.
+/// Without the semantic signal, a result's span is its chunk holding the most distinct query terms.
+fn lexical_spans(
+    repo: &Repository,
+    changes: &WorktreeChanges,
+    committed: &[Entry],
+    query: &str,
+    results: &mut [RankedPath],
+) -> Result<()> {
+    let query = query.to_lowercase();
+    let terms: BTreeSet<_> = words(&query).collect();
+    if terms.is_empty() {
+        return Ok(());
+    }
+    set_spans(
+        repo,
+        changes,
+        committed,
+        results,
+        |_| true,
+        |path, bytes| {
+            best_span(path, bytes, |source| {
+                let source = source.to_lowercase();
+                words(&source)
+                    .filter(|word| terms.contains(word))
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            })
+        },
+    )
+}
+
+/// Set the span of each `wanted` result from the very source snapshot the lookup
+/// scored: its working-tree change, else its committed blob.
+fn set_spans(
+    repo: &Repository,
+    changes: &WorktreeChanges,
+    committed: &[Entry],
+    results: &mut [RankedPath],
+    wanted: impl Fn(&[u8]) -> bool,
+    mut span: impl FnMut(&[u8], &[u8]) -> Result<Option<SourceSpan>>,
+) -> Result<()> {
     let mut blob_hits = BTreeMap::new();
     for (i, hit) in results.iter_mut().enumerate() {
-        if let Some(&index) = winners.get(&hit.path) {
+        if wanted(&hit.path) {
             if let Some(Some(bytes)) = changes.get(&hit.path) {
-                hit.span = Some(winning_span(&hit.path, bytes, index)?);
+                hit.span = span(&hit.path, bytes)?;
             } else {
-                blob_hits.insert(hit.path.clone(), (i, index));
+                blob_hits.insert(hit.path.clone(), i);
             }
         }
     }
@@ -249,14 +310,13 @@ pub(crate) fn live(
         repo.read_blobs(
             committed.iter().filter(|e| blob_hits.contains_key(&e.path)),
             |entry, bytes| {
-                let (i, index) = blob_hits[&entry.path];
-                let bytes = bytes.with_context(|| format!("missing winning blob {}", entry.oid))?;
-                results[i].span = Some(winning_span(&entry.path, bytes, index)?);
+                let bytes = bytes.with_context(|| format!("missing scored blob {}", entry.oid))?;
+                results[blob_hits[&entry.path]].span = span(&entry.path, bytes)?;
                 Ok(())
             },
         )?;
     }
-    Ok((results, false))
+    Ok(())
 }
 
 fn top_paths(scores: &Scores, weights: Option<&Weights>) -> Vec<RankedPath> {
