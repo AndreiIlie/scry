@@ -33,28 +33,93 @@ fn four_signals_share_ranks_and_follow_the_index_through_a_rewind() -> Result<()
     assert_eq!(paths[0].0, "docs/core.rs");
     let r = |rank: u8| 1.0 / (60.0 + f64::from(rank));
     for (path, expected) in [
-        ("docs/core.rs", r(1) + r(1) + r(5)), // BM25, full path, recency.
-        ("src/core.rs", r(2) + r(2)),         // Basename and recency.
-        ("docs/ref.txt", r(3) + r(2)),        // Shared path term and recency.
-        ("notes.txt", r(2) + r(2)),           // Weaker BM25 and recency.
-        ("peer.bin", r(5) + r(1)),            // Recency and co-change only.
-        ("newest", r(1)),                     // Most recent touch.
+        ("docs/core.rs", r(1) + r(1) + r(5) + 6.0 / 61.0), // BM25, full path, recency, lift.
+        ("src/core.rs", r(2) + r(2) + 3.0 / 61.0),         // Basename, recency, half the lift.
+        ("docs/ref.txt", r(3) + r(2)),                     // Shared path term and recency.
+        ("notes.txt", r(2) + r(2)),                        // Weaker BM25 and recency.
+        ("peer.bin", r(5) + r(1)),                         // Recency and co-change only.
+        ("newest", r(1)),                                  // Most recent touch.
     ] {
         assert!(
             (score(&paths, path) - expected).abs() < 1e-9,
             "{path}: {paths:?}"
         );
     }
-    let ties: Vec<_> = paths
-        .iter()
-        .filter(|(name, _)| name == "notes.txt" || name == "src/core.rs")
-        .map(|(name, _)| name.as_str())
-        .collect();
-    assert_eq!(ties, ["notes.txt", "src/core.rs"]);
     fixture.git(&["switch", "--detach", "HEAD~2"], 3)?;
     assert_eq!(fixture.locate(&fixture.repo, query)?, root);
     let count: i64 = db.query_row("SELECT count(*) FROM file_fts", [], |row| row.get(0))?;
     assert_eq!(count, 1);
+    Ok(())
+}
+
+#[test]
+fn named_files_gain_untrained_votes_split_among_files_sharing_the_name() -> Result<()> {
+    let f = Fixture::new()?;
+    for (path, text) in [
+        ("lib/alpha.txt", "one"),
+        ("doc/alpha.txt", "two"),
+        ("src/widget.rs", "three"),
+        ("src/gauge.rs", "four"),
+        ("ui/gauge.ts", "five"),
+        ("build/Makefile", "six"),
+        ("decoy", "seven"),
+    ] {
+        f.write(path, text.as_bytes())?;
+    }
+    f.commit(1, "Add files")?;
+    f.write("decoy", b"eight")?;
+    f.commit(2, "alpha repaired")?;
+
+    // The decoy wins recency, co-change with the full-path match, and its past fix.
+    let full = f.locate(&f.repo, "lib/alpha.txt")?;
+    assert_eq!(full[0].0, "lib/alpha.txt");
+    let r = |rank: u8| 1.0 / (60.0 + f64::from(rank));
+    // Path, recency, then co-change with the leading path match, past fixes and the lift.
+    for (query, path, expected) in [
+        ("lib/alpha.txt", "lib/alpha.txt", r(1) + r(2) + 6.0 / 61.0),
+        (
+            "lib/alpha.txt",
+            "doc/alpha.txt",
+            r(2) + r(2) + r(1) + 3.0 / 61.0,
+        ),
+        ("lib/alpha.txt", "decoy", r(1) + r(1) + r(1)),
+        ("alpha.txt", "doc/alpha.txt", r(1) + r(2) + 3.0 / 61.0),
+        (
+            "alpha.txt",
+            "lib/alpha.txt",
+            r(1) + r(2) + r(1) + 3.0 / 61.0,
+        ),
+        ("Widget::run", "src/widget.rs", r(1) + r(2) + 1.0 / 61.0),
+        ("Gauge::read", "src/gauge.rs", r(1) + r(2) + 1.0 / 122.0),
+        (
+            "Gauge::read",
+            "ui/gauge.ts",
+            r(1) + r(2) + r(1) + 1.0 / 122.0,
+        ),
+        ("widget.py", "src/widget.rs", r(1) + r(2)), // A shared term, not the stem.
+        ("the Makefile", "build/Makefile", r(1) + r(2) + 1.0 / 61.0),
+    ] {
+        let paths = f.locate(&f.repo, query)?;
+        assert!(
+            (score(&paths, path) - expected).abs() < 1e-9,
+            "{query}, {path}: {paths:?}"
+        );
+    }
+    // Equal scores rank by path.
+    let ties: Vec<_> = full
+        .iter()
+        .filter(|(_, score)| (score - r(2) - r(1)).abs() < 1e-9)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        ties,
+        [
+            "build/Makefile",
+            "src/gauge.rs",
+            "src/widget.rs",
+            "ui/gauge.ts"
+        ]
+    );
     Ok(())
 }
 

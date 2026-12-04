@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::Arc,
 };
@@ -445,7 +445,7 @@ fn fuse_history(scores: &mut Scores, matches: Vec<(Vec<u8>, f64)>) {
     );
 }
 
-/// Full paths, then basenames, then the number of shared terms.
+/// Full paths, then basenames, then filename stems, then the number of shared terms.
 fn fuse_path(scores: &mut Scores, matches: Vec<(Vec<u8>, (u8, usize))>) {
     fuse(
         scores,
@@ -453,8 +453,9 @@ fn fuse_path(scores: &mut Scores, matches: Vec<(Vec<u8>, (u8, usize))>) {
         matches,
         |a, b| b.cmp(a),
         |&(tier, shared)| match tier {
-            3 => 1.0,
-            2 => 2.0 / 3.0,
+            4 => 1.0,
+            3 => 2.0 / 3.0,
+            2 => 0.5,
             _ => shared as f64 / (shared as f64 + 1.0) / 3.0,
         },
     );
@@ -546,20 +547,36 @@ impl Query<'_> {
         })
     }
 
-    fn path_match(&self, path: &[u8]) -> Option<(u8, usize)> {
-        let path = String::from_utf8_lossy(path).to_lowercase();
-        if self.mentions(&path, false) {
+    /// The tier of a lowercased path's best match: 4 for the full path, 3 for
+    /// a basename with its extension, 2 for a filename stem, 1 for shared terms.
+    fn path_match(&self, path: &str) -> Option<(u8, usize)> {
+        if self.mentions(path, false) {
+            return Some((4, 0));
+        }
+        let (basename, stem) = file_name(path);
+        if stem != basename && self.mentions(basename, true) {
             return Some((3, 0));
         }
-        if self.mentions(path.rsplit('/').next().unwrap(), true) {
+        if self.mentions(stem, true) {
             return Some((2, 0));
         }
-        let shared = words(&path)
+        let shared = words(path)
             .filter(|word| self.terms.contains(word))
             .collect::<BTreeSet<_>>()
             .len();
         (shared > 0).then_some((1, shared))
     }
+}
+
+/// A path's basename and stem, the basename without its last extension.
+/// A basename with no extension is its own stem.
+fn file_name(path: &str) -> (&str, &str) {
+    let basename = path.rsplit('/').next().unwrap();
+    let stem = match basename.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => basename,
+    };
+    (basename, stem)
 }
 
 enum HistoryScope<'a, 'graph> {
@@ -606,10 +623,31 @@ fn lexical_scores(index_db: &Connection, text: &str, scope: HistoryScope) -> Res
         .collect();
         fuse_history(&mut scores, historical);
     }
-    let path_matches = scores
+    let lowered: Vec<_> = scores
         .keys()
-        .filter_map(|path| query.path_match(path).map(|value| (path.clone(), value)))
+        .map(|path| String::from_utf8_lossy(path).to_lowercase())
         .collect();
+    let (mut basenames, mut stems) = (HashMap::new(), HashMap::new());
+    for path in &lowered {
+        let (basename, stem) = file_name(path);
+        *basenames.entry(basename).or_insert(0_usize) += 1;
+        *stems.entry(stem).or_insert(0_usize) += 1;
+    }
+    // A named file's lift in rank-one votes, split among the files sharing its name.
+    let mut path_matches = Vec::new();
+    for ((path, signals), lower) in scores.iter_mut().zip(&lowered) {
+        if let Some(value) = query.path_match(lower) {
+            let (basename, stem) = file_name(lower);
+            let votes = match value.0 {
+                4 => 6.0,
+                3 => 6.0 / basenames[basename] as f64,
+                2 => 1.0 / stems[stem] as f64,
+                _ => 0.0,
+            };
+            signals.lift = votes / 61.0;
+            path_matches.push((path.clone(), value));
+        }
+    }
     fuse_path(&mut scores, path_matches);
 
     let seed = scores
@@ -644,7 +682,7 @@ pub(crate) fn ranked<'a>(scores: &'a Scores, weights: Option<&Weights>) -> Vec<(
     let mut ranked: Vec<_> = scores
         .iter()
         .map(|(path, signals)| {
-            let score = weights.map_or_else(|| signals.baseline(), |w| signals.score(w));
+            let score = weights.map_or_else(|| signals.untrained(), |w| signals.score(w));
             (path.as_slice(), score)
         })
         .collect();

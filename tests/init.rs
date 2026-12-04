@@ -121,6 +121,7 @@ fn init(f: &Fixture, mode: Init, encoder: impl SemanticEncoder) -> Result<(Strin
 /// Locate's stdout and stderr, and whether it loaded the full encoder.
 fn locate(
     f: &Fixture,
+    query: &str,
     json: bool,
     check_runtime: impl FnOnce() -> Result<()>,
     encoder: impl SemanticEncoder,
@@ -130,7 +131,7 @@ fn locate(
     scry::run_locate_command(
         &Repository::open(&f.repo)?,
         &f.data_root(),
-        "w03x repaired",
+        query,
         json,
         check_runtime,
         || {
@@ -183,6 +184,7 @@ fn init_reports_progress_trains_and_leaves_no_committed_file_to_encode() -> Resu
     let encoded = documents.load(Ordering::SeqCst);
     let (out, err, loaded) = locate(
         &f,
+        "w03x repaired",
         false,
         || bail!("no runtime check"),
         FakeEncoder::new(&documents),
@@ -197,6 +199,7 @@ fn init_reports_progress_trains_and_leaves_no_committed_file_to_encode() -> Resu
 /// What a lookup, a broken runtime, the CLI and a second init saw during a warm-up.
 struct During {
     lexical: Result<(String, String, bool)>,
+    named: Result<(String, String, bool)>,
     json: Result<(String, String, bool)>,
     broken: Result<(String, String, bool)>,
     cli: io::Result<Output>,
@@ -212,10 +215,30 @@ fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> 
     *encoder.during.lock().unwrap() = Some(Box::new(|| {
         let unused = AtomicUsize::new(0);
         *during.lock().unwrap() = Some(During {
-            lexical: locate(&f, false, || Ok(()), FakeEncoder::new(&unused)),
-            json: locate(&f, true, || Ok(()), FakeEncoder::new(&unused)),
+            lexical: locate(
+                &f,
+                "w03x repaired",
+                false,
+                || Ok(()),
+                FakeEncoder::new(&unused),
+            ),
+            named: locate(
+                &f,
+                "README w03x repaired",
+                false,
+                || Ok(()),
+                FakeEncoder::new(&unused),
+            ),
+            json: locate(
+                &f,
+                "w03x repaired",
+                true,
+                || Ok(()),
+                FakeEncoder::new(&unused),
+            ),
             broken: locate(
                 &f,
+                "w03x repaired",
                 false,
                 || bail!("broken runtime"),
                 FakeEncoder::new(&unused),
@@ -240,6 +263,8 @@ fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> 
     assert!(!loaded);
     assert_eq!(err.trim_end(), NOTICE);
     assert!(out.lines().next().unwrap().ends_with("w03x/t.txt"), "{out}");
+    let out = during.named?.0;
+    assert!(out.lines().next().unwrap().ends_with("\tREADME"), "{out}");
     let hits: Vec<serde_json::Value> = serde_json::from_str(&during.json?.0)?;
     assert_eq!(hits[0]["path"], "w03x/t.txt");
     assert_eq!(hits[0]["span"], top_span());
@@ -259,6 +284,7 @@ fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> 
 
     let (_, err, loaded) = locate(
         &f,
+        "w03x repaired",
         false,
         || bail!("no runtime check"),
         FakeEncoder::new(&documents),
@@ -293,9 +319,15 @@ fn overlapping_cold_lookups_encode_committed_files_once() -> Result<()> {
             || bail!("the contender already passed the initial warm-up probe"),
             || {
                 // Start the holder after the contender passes the initial probe.
-                first = Some(
-                    scope.spawn(move || locate(f, false, || bail!("no runtime check"), encoder)),
-                );
+                first = Some(scope.spawn(move || {
+                    locate(
+                        f,
+                        "w03x repaired",
+                        false,
+                        || bail!("no runtime check"),
+                        encoder,
+                    )
+                }));
                 started.recv()?;
                 Ok(FakeEncoder::new(&contender_documents))
             },
@@ -326,6 +358,7 @@ fn overlapping_cold_lookups_encode_committed_files_once() -> Result<()> {
 
     let (warm_out, warm_err, loaded) = locate(
         f,
+        "w03x repaired",
         false,
         || bail!("the cold holder should have released the lock"),
         FakeEncoder::new(&documents),

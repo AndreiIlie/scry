@@ -39,6 +39,8 @@ pub(crate) struct Signals {
     pub rank: [usize; SIGNALS],
     /// Higher-is-better strength normalized within the query to [0, 1].
     pub strength: [f64; SIGNALS],
+    /// Votes untrained ranking adds when the query names this file. Features ignore it.
+    pub lift: f64,
 }
 
 impl Signals {
@@ -54,6 +56,11 @@ impl Signals {
         let mut votes: [f64; SIGNALS] = std::array::from_fn(|s| self.vote(s));
         votes.sort_unstable_by(f64::total_cmp);
         votes.iter().sum()
+    }
+
+    /// The equal-weight score plus the named-file lift, used without a trained model.
+    pub fn untrained(&self) -> f64 {
+        self.baseline() + self.lift
     }
 
     pub fn features(&self) -> [f64; FEATURES] {
@@ -431,7 +438,7 @@ mod tests {
 
     #[test]
     fn features_follow_each_signals_rank_and_normalized_strength() {
-        let mut scores: Scores = ["a", "b", "c", "d"]
+        let mut scores: Scores = ["a", "b", "c", "d", "e"]
             .into_iter()
             .map(|name| (path(name), Signals::default()))
             .collect();
@@ -442,8 +449,9 @@ mod tests {
         fuse_path(
             &mut scores,
             vec![
-                (path("a"), (3, 0)),
-                (path("b"), (2, 0)),
+                (path("a"), (4, 0)),
+                (path("b"), (3, 0)),
+                (path("e"), (2, 0)),
                 (path("c"), (1, 2)),
                 (path("d"), (1, 1)),
             ],
@@ -503,7 +511,7 @@ mod tests {
                 "c",
                 [
                     signal(3., 0.25),
-                    signal(3., 2. / 3. / 3.),
+                    signal(4., 2. / 3. / 3.),
                     signal(1., 1.),
                     signal(1., 1.),
                     absent,
@@ -514,12 +522,16 @@ mod tests {
                 "d",
                 [
                     absent,
-                    signal(4., 0.5 / 3.),
+                    signal(5., 0.5 / 3.),
                     absent,
                     absent,
                     signal(1., 1.),
                     absent,
                 ],
+            ),
+            (
+                "e",
+                [absent, signal(3., 0.5), absent, absent, absent, absent],
             ),
         ];
         for (name, signals) in expected {

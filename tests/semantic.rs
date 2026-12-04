@@ -396,19 +396,21 @@ fn sparse_lookup_skips_an_unavailable_committed_blob() -> Result<()> {
 fn benchmark_semantic_weight_matches_live_on_both_sides_of_a_tie() -> Result<()> {
     // Both paths share the recency rank. One gets a path vote and the other a semantic vote.
     // Reversing the path order makes either a heavier or a lighter semantic vote observable.
-    for (lexical, semantic) in [("alpha", "z_sem"), ("zulu", "a_sem")] {
+    // The path vote comes from a shared term, which names no file and gets no lift.
+    for (query, semantic) in [("alpha", "z_sem"), ("zulu", "a_sem")] {
+        let lexical = &format!("{query}_doc");
         let f = Fixture::new()?;
         f.write(lexical, b"")?;
         f.commit(1, "initial")?;
         f.write(semantic, b"paired")?;
         f.commit(1, "update")?;
         let enc = FakeEncoder::default();
-        let mut order = [lexical, semantic];
+        let mut order = [lexical.as_str(), semantic];
         order.sort_unstable();
-        let live = f.locate_with_encoder(&f.repo, lexical, &enc)?;
+        let live = f.locate_with_encoder(&f.repo, query, &enc)?;
         assert_eq!(live, order.map(|path| (path.to_owned(), 2. / 61.)));
         f.write(order[0], b"repaired")?;
-        f.commit(2, lexical)?;
+        f.commit(2, query)?;
         let report = f.benchmark_output(&f.repo, &enc)?;
         assert!(
             report.lines().any(|line| line == "Scored cases: 1"),
