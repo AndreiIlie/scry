@@ -61,7 +61,7 @@ fn named_files_gain_untrained_votes_split_among_files_sharing_the_name() -> Resu
         ("src/widget.rs", "three"),
         ("src/gauge.rs", "four"),
         ("ui/gauge.ts", "five"),
-        ("build/Makefile", "six"),
+        ("Makefile", "six"),
         ("decoy", "seven"),
     ] {
         f.write(path, text.as_bytes())?;
@@ -97,7 +97,8 @@ fn named_files_gain_untrained_votes_split_among_files_sharing_the_name() -> Resu
             r(1) + r(2) + r(1) + 1.0 / 122.0,
         ),
         ("widget.py", "src/widget.rs", r(1) + r(2)), // A shared term, not the stem.
-        ("the Makefile", "build/Makefile", r(1) + r(2) + 1.0 / 61.0),
+        ("the Makefile", "Makefile", r(1) + r(2) + 1.0 / 61.0),
+        ("./Makefile", "Makefile", r(1) + r(2) + 6.0 / 61.0),
     ] {
         let paths = f.locate(&f.repo, query)?;
         assert!(
@@ -113,12 +114,7 @@ fn named_files_gain_untrained_votes_split_among_files_sharing_the_name() -> Resu
         .collect();
     assert_eq!(
         ties,
-        [
-            "build/Makefile",
-            "src/gauge.rs",
-            "src/widget.rs",
-            "ui/gauge.ts"
-        ]
+        ["Makefile", "src/gauge.rs", "src/widget.rs", "ui/gauge.ts"]
     );
     Ok(())
 }

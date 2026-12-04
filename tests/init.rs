@@ -224,7 +224,7 @@ fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> 
             ),
             named: locate(
                 &f,
-                "README w03x repaired",
+                "w03x/d.txt repaired",
                 false,
                 || Ok(()),
                 FakeEncoder::new(&unused),
@@ -264,7 +264,10 @@ fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> 
     assert_eq!(err.trim_end(), NOTICE);
     assert!(out.lines().next().unwrap().ends_with("w03x/t.txt"), "{out}");
     let out = during.named?.0;
-    assert!(out.lines().next().unwrap().ends_with("\tREADME"), "{out}");
+    assert!(
+        out.lines().next().unwrap().ends_with("\tw03x/d.txt"),
+        "{out}"
+    );
     let hits: Vec<serde_json::Value> = serde_json::from_str(&during.json?.0)?;
     assert_eq!(hits[0]["path"], "w03x/t.txt");
     assert_eq!(hits[0]["span"], top_span());

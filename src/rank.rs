@@ -550,10 +550,16 @@ impl Query<'_> {
     /// The tier of a lowercased path's best match: 4 for the full path, 3 for
     /// a basename with its extension, 2 for a filename stem, 1 for shared terms.
     fn path_match(&self, path: &str) -> Option<(u8, usize)> {
-        if self.mentions(path, false) {
+        let (basename, stem) = file_name(path);
+        let full_path = if path == stem {
+            // A bare root name without an extension is a stem. `./` makes it a path.
+            self.mentions(&format!("./{path}"), false)
+        } else {
+            self.mentions(path, false)
+        };
+        if full_path {
             return Some((4, 0));
         }
-        let (basename, stem) = file_name(path);
         if stem != basename && self.mentions(basename, true) {
             return Some((3, 0));
         }

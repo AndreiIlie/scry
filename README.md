@@ -142,7 +142,7 @@ Each lookup scores every file by six signals:
 - **Past fixes**: BM25 over one document per reachable commit, its message plus the latest pre-fix wording of each linked issue or pull request. Each matching commit credits every current file it touched.
 - **Semantic**: tree-sitter chunks with file and scope headers (plain-text chunks otherwise), encoded with frozen `lightonai/LateOn-Code-edge` via `next-plaid-onnx` and scored by exact MaxSim. The best chunk ranks its file.
 
-The signals are fused by reciprocal rank with equal weights, and a file the query names gets six more rank-one votes for its full path or basename, or one for its bare stem, split evenly among the files sharing that name. Once `scry train` or `scry init` has saved a model, a linear ranker trained on the repository's past fixes scores the files instead, without these extra votes.
+During a warm-up or when no usable trained model is available, the signals are fused by reciprocal rank with equal weights. A file the query names gets six more rank-one votes for its full path or basename with extension, or one for its bare stem, split evenly among the files sharing that name. A trained model scores the files without these extra votes when it is used.
 
 ## Files and settings
 
