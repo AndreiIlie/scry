@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn features_follow_each_signals_rank_and_normalized_strength() {
-        let mut scores: Scores = ["a", "b", "c", "d", "e"]
+        let mut scores: Scores = ["a", "b", "c", "d"]
             .into_iter()
             .map(|name| (path(name), Signals::default()))
             .collect();
@@ -449,9 +449,8 @@ mod tests {
         fuse_path(
             &mut scores,
             vec![
-                (path("a"), (4, 0)),
-                (path("b"), (3, 0)),
-                (path("e"), (2, 0)),
+                (path("a"), (3, 0)),
+                (path("b"), (2, 0)),
                 (path("c"), (1, 2)),
                 (path("d"), (1, 1)),
             ],
@@ -511,7 +510,7 @@ mod tests {
                 "c",
                 [
                     signal(3., 0.25),
-                    signal(4., 2. / 3. / 3.),
+                    signal(3., 2. / 3. / 3.),
                     signal(1., 1.),
                     signal(1., 1.),
                     absent,
@@ -522,16 +521,12 @@ mod tests {
                 "d",
                 [
                     absent,
-                    signal(5., 0.5 / 3.),
+                    signal(4., 0.5 / 3.),
                     absent,
                     absent,
                     signal(1., 1.),
                     absent,
                 ],
-            ),
-            (
-                "e",
-                [absent, signal(3., 0.5), absent, absent, absent, absent],
             ),
         ];
         for (name, signals) in expected {

@@ -136,13 +136,13 @@ It reports:
 Each lookup scores every file by six signals:
 
 - **Content**: SQLite FTS5 BM25 over UTF-8 files without NUL bytes.
-- **Path**: matches on the full path, then the basename with its extension, then the filename stem (the basename without its last extension, so `Cache::refresh` names `src/cache.rs`), then shared terms. Names match whole and regardless of case.
+- **Path**: matches on the full path, then the basename, then shared terms.
 - **Recency**: each file's latest reachable touch.
 - **Co-change**: commits a file shares with the leading text and path matches.
 - **Past fixes**: BM25 over one document per reachable commit, its message plus the latest pre-fix wording of each linked issue or pull request. Each matching commit credits every current file it touched.
 - **Semantic**: tree-sitter chunks with file and scope headers (plain-text chunks otherwise), encoded with frozen `lightonai/LateOn-Code-edge` via `next-plaid-onnx` and scored by exact MaxSim. The best chunk ranks its file.
 
-During a warm-up or when no usable trained model is available, the signals are fused by reciprocal rank with equal weights. A file the query names gets six more rank-one votes for its full path or basename with extension, or one for its bare stem, split evenly among the files sharing that name. A trained model scores the files without these extra votes when it is used.
+During a warm-up or when no usable trained model is available, the signals are fused by reciprocal rank with equal weights. A file the query names gets six more rank-one votes for its full path or basename with extension, or one for its bare stem (the basename without its last extension, so `Cache::refresh` names `src/cache.rs`), split evenly among the files sharing that name. A trained model scores the files without these extra votes when it is used.
 
 ## Files and settings
 

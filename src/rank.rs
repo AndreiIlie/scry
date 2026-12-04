@@ -445,7 +445,7 @@ fn fuse_history(scores: &mut Scores, matches: Vec<(Vec<u8>, f64)>) {
     );
 }
 
-/// Full paths, then basenames, then filename stems, then the number of shared terms.
+/// Full paths, then basenames, then the number of shared terms.
 fn fuse_path(scores: &mut Scores, matches: Vec<(Vec<u8>, (u8, usize))>) {
     fuse(
         scores,
@@ -453,9 +453,8 @@ fn fuse_path(scores: &mut Scores, matches: Vec<(Vec<u8>, (u8, usize))>) {
         matches,
         |a, b| b.cmp(a),
         |&(tier, shared)| match tier {
-            4 => 1.0,
-            3 => 2.0 / 3.0,
-            2 => 0.5,
+            3 => 1.0,
+            2 => 2.0 / 3.0,
             _ => shared as f64 / (shared as f64 + 1.0) / 3.0,
         },
     );
@@ -547,9 +546,25 @@ impl Query<'_> {
         })
     }
 
-    /// The tier of a lowercased path's best match: 4 for the full path, 3 for
-    /// a basename with its extension, 2 for a filename stem, 1 for shared terms.
+    /// The PATH signal's tier for a lowercased path: 3 for the full path,
+    /// 2 for the basename, 1 for shared terms.
     fn path_match(&self, path: &str) -> Option<(u8, usize)> {
+        if self.mentions(path, false) {
+            return Some((3, 0));
+        }
+        if self.mentions(path.rsplit('/').next().unwrap(), true) {
+            return Some((2, 0));
+        }
+        let shared = words(path)
+            .filter(|word| self.terms.contains(word))
+            .collect::<BTreeSet<_>>()
+            .len();
+        (shared > 0).then_some((1, shared))
+    }
+
+    /// How a lowercased path is named, for its untrained lift: 3 for the full
+    /// path, 2 for a basename with its extension, 1 for a filename stem.
+    fn name_match(&self, path: &str) -> Option<u8> {
         let (basename, stem) = file_name(path);
         let full_path = if path == stem {
             // A bare root name without an extension is a stem. `./` makes it a path.
@@ -558,19 +573,14 @@ impl Query<'_> {
             self.mentions(path, false)
         };
         if full_path {
-            return Some((4, 0));
+            Some(3)
+        } else if stem != basename && self.mentions(basename, true) {
+            Some(2)
+        } else if self.mentions(stem, true) {
+            Some(1)
+        } else {
+            None
         }
-        if stem != basename && self.mentions(basename, true) {
-            return Some((3, 0));
-        }
-        if self.mentions(stem, true) {
-            return Some((2, 0));
-        }
-        let shared = words(path)
-            .filter(|word| self.terms.contains(word))
-            .collect::<BTreeSet<_>>()
-            .len();
-        (shared > 0).then_some((1, shared))
     }
 }
 
@@ -642,15 +652,16 @@ fn lexical_scores(index_db: &Connection, text: &str, scope: HistoryScope) -> Res
     // A named file's lift in rank-one votes, split among the files sharing its name.
     let mut path_matches = Vec::new();
     for ((path, signals), lower) in scores.iter_mut().zip(&lowered) {
-        if let Some(value) = query.path_match(lower) {
+        if let Some(tier) = query.name_match(lower) {
             let (basename, stem) = file_name(lower);
-            let votes = match value.0 {
-                4 => 6.0,
-                3 => 6.0 / basenames[basename] as f64,
-                2 => 1.0 / stems[stem] as f64,
-                _ => 0.0,
+            let votes = match tier {
+                3 => 6.0,
+                2 => 6.0 / basenames[basename] as f64,
+                _ => 1.0 / stems[stem] as f64,
             };
             signals.lift = votes / 61.0;
+        }
+        if let Some(value) = query.path_match(lower) {
             path_matches.push((path.clone(), value));
         }
     }
@@ -714,4 +725,22 @@ fn live_touches(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stems_lift_without_changing_path_tiers() {
+        let text = "cache::refresh, the makefile";
+        let query = Query {
+            text,
+            terms: words(text).collect(),
+        };
+        assert_eq!(query.path_match("src/cache.rs"), Some((1, 1)));
+        assert_eq!(query.path_match("makefile"), Some((3, 0)));
+        assert_eq!(query.name_match("src/cache.rs"), Some(1));
+        assert_eq!(query.name_match("makefile"), Some(1));
+    }
 }
