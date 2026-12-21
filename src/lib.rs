@@ -26,6 +26,7 @@ use semantic::{
     SemanticEncoder, adapter,
     cache::{ActiveFiles, Edits, SemanticCache, chunk_inline},
 };
+use warmup::Warmup;
 
 pub fn run_locate(
     repo: &Repository,
@@ -57,6 +58,7 @@ pub fn run_locate_command<E: SemanticEncoder>(
     let mut reason = failure
         .as_ref()
         .map(|failure| format!("last attempt failed: {failure}"));
+    let mut warmup = None;
     if let Some(model) = prepared_model(repo, data_dir, &cache)? {
         match catch_up(
             repo,
@@ -65,6 +67,7 @@ pub fn run_locate_command<E: SemanticEncoder>(
             &lookup,
             &mut cache,
             &model,
+            &mut warmup,
             load_encoder,
         ) {
             Ok(Some((encoder, embedding))) => {
@@ -81,7 +84,12 @@ pub fn run_locate_command<E: SemanticEncoder>(
     }
     drop(cache);
     let paths = lookup.five_signals(json)?;
-    let started = warmup::start(repo, data_dir).and_then(|warmup| match warmup {
+    // Keep a warm-up the catch-up already holds, so that nothing takes it in between.
+    let warmup = match warmup {
+        Some(warmup) => Ok(Some(warmup)),
+        None => warmup::start(repo, data_dir),
+    };
+    let started = warmup.and_then(|warmup| match warmup {
         Some(warmup) => start(BackgroundJob {
             warmup,
             repo,
@@ -111,7 +119,9 @@ pub fn run_locate_command<E: SemanticEncoder>(
 }
 
 /// Encode what changed since the last lookup. None means that would take too long, another
-/// process is encoding, or `model` is no longer the one that loads.
+/// process is encoding, or `model` is no longer the one that loads. Unless it succeeds,
+/// a warm-up it took stays in `warmup`.
+#[allow(clippy::too_many_arguments)]
 fn catch_up<E: SemanticEncoder>(
     repo: &Repository,
     data_dir: &Path,
@@ -119,6 +129,7 @@ fn catch_up<E: SemanticEncoder>(
     lookup: &Lookup,
     cache: &mut SemanticCache,
     model: &str,
+    warmup: &mut Option<Warmup>,
     load_encoder: impl FnOnce() -> Result<E>,
 ) -> Result<Option<(E, Option<Array2<f32>>)>> {
     let edits = lookup.edits(head);
@@ -130,9 +141,8 @@ fn catch_up<E: SemanticEncoder>(
     let Some(mut files) = chunk_inline(repo, &missing, &edits)? else {
         return Ok(None);
     };
-    let mut warmup = None;
     if !files.is_empty() {
-        warmup = warmup::start(repo, data_dir)?;
+        *warmup = warmup::start(repo, data_dir)?;
         if warmup.is_none() {
             return Ok(None);
         }
@@ -149,8 +159,8 @@ fn catch_up<E: SemanticEncoder>(
         return Ok(None);
     }
     cache.encode_chunked(model, &encoder, files)?;
-    drop(warmup);
     let embedding = lookup.embed(&encoder)?;
+    *warmup = None;
     Ok(Some((encoder, embedding)))
 }
 
