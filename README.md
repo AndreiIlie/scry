@@ -1,6 +1,6 @@
 # Scry
 
-Scry finds the files an issue touches in a Git repository and reads back only the code that matters. It ranks files with text search, paths, Git history, past fixes and a code embedding model, then reorders them with a ranker trained on the repository's own history. It runs locally as one binary, and coding agents call it before opening files.
+Scry finds the files an issue touches in a Git repository and reads back only the code that matters. It ranks files with text search, paths, Git history, past fixes and a code embedding model, then reorders them with a ranker trained on the repository's own history. It runs locally as one binary.
 
 ## Results
 
@@ -85,7 +85,7 @@ Prints part of one file as it is on disk. `PATH` is relative to the repository r
 ### `scry install-agent`
 
 - Writes the bundled skill to `~/.agents/skills/scry/SKILL.md` (Codex, agy) and `~/.claude/skills/scry/SKILL.md` (Claude Code), replacing older copies, and prints both paths. It works from any folder.
-- The skill has the agent run `scry locate --json` before opening files, then slice the spans it reports.
+- After exploring the repository independently, the agent runs `scry locate --json` for a second opinion. It can follow any useful leads and continue normally if Scry is unavailable.
 - Invoke it with `/scry` in Claude Code and agy, or `$scry` in Codex. Each agent also loads it on its own when a task matches its description.
 
 ### `scry train`

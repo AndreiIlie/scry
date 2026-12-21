@@ -1,16 +1,17 @@
 ---
 name: scry
-description: Find the files and definitions an issue, bug report or task touches with the scry CLI, then read only those spans. Use before opening whole files in a Git repository.
+description: Get a second opinion on which files and definitions an issue, bug report or task may touch. Use the scry CLI after exploring the Git repository independently.
 ---
 
 # Scry
 
-`scry` ranks the files of a Git checkout for a task and reads exact spans from them.
-Locate first, then slice what it found instead of reading whole files.
+First explore the checkout with your usual tools and form your own view of where the task fits.
+Then use `scry` for a second opinion. The results are optional leads. You can ignore any or all of them.
 
 ## 1. Locate
 
-Run it in the checkout, or add `--repo PATH`, with the task's own wording:
+Use the original task wording so your initial guesses don't steer the ranking.
+Run this in the checkout or add `--repo PATH`.
 
 ```sh
 scry locate --json "<the issue or task text>"
@@ -27,14 +28,13 @@ It prints a JSON array of up to ten results, best first:
 - `scope` and `signature` name the enclosing declaration, and are `null` for plain text or code outside any declaration.
 - `span` is `null` when no chunk matched, for example in a binary file.
 - `path_bytes` appears only when the path is not valid UTF-8.
-- Ranks are leads, not proof: check the top results before concluding.
 
 The first lookup in a repository builds its index and may download the model, so it can be slow.
 Lookups include uncommitted edits and untracked files that Git does not ignore.
 
 ## 2. Slice
 
-Read the span `locate` reported, or survey a file first:
+If a result looks useful, you can read its span or survey the file.
 
 ```sh
 scry slice src/cache.rs --symbol Cache::refresh   # the complete definition
@@ -50,6 +50,6 @@ scry slice src/cache.rs --skeleton                # declarations in source order
 - `--symbol` and `--skeleton` need a language scry parses; `--lines` works on any UTF-8 text file.
 - `slice` reads the file as it is now, while `locate` lines describe the contents it scored: after an edit, run `locate` again before slicing by line.
 
-## When scry is unavailable
+## If scry can't help
 
-If `scry` is missing, or reports that ONNX Runtime or the model cannot load, stop and tell the user its message.
+If `scry` is unavailable, a command fails or the results are unhelpful, continue the task with your usual tools.
