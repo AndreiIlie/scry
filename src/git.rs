@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
-    fs,
+    fmt, fs,
     io::{self, BufRead, Read, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use std::{
     sync::LazyLock,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use regex::Regex;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -41,6 +41,31 @@ pub struct Entry {
     pub oid: String,
     pub is_blob: bool,
 }
+
+/// A file whose contents Git lacks, as in a partial clone.
+#[derive(Debug)]
+pub(crate) struct MissingBlob {
+    path: Vec<u8>,
+    oid: String,
+}
+
+impl MissingBlob {
+    pub fn new(entry: &Entry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            oid: entry.oid.clone(),
+        }
+    }
+}
+
+impl fmt::Display for MissingBlob {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let path = String::from_utf8_lossy(&self.path);
+        write!(f, "missing Git blob {} for {path}", self.oid)
+    }
+}
+
+impl std::error::Error for MissingBlob {}
 
 /// One changed file. A rename carries both names in the same change.
 #[derive(Debug)]
@@ -339,7 +364,22 @@ impl Repository {
 
     /// Compare complete trees, including across branches. None denotes the empty tree.
     pub fn changes(&self, base: Option<&str>, tip: &str) -> Result<Vec<Change>> {
-        self.compare_trees(base, tip, true)
+        self.compare_trees(base, tip, true).or_else(|error| {
+            // Finding renames reads the files on both sides, which Git may lack.
+            let changes = self.compare_trees(base, tip, false)?;
+            let files = changes.iter().flat_map(|c| [&c.old, &c.new]).flatten();
+            let mut missing = None;
+            self.read_blobs(files.filter(|entry| entry.is_blob), |entry, contents| {
+                if contents.is_none() && missing.is_none() {
+                    missing = Some(MissingBlob::new(entry));
+                }
+                Ok(())
+            })?;
+            Err(match missing {
+                Some(missing) => Error::new(missing).context(error),
+                None => error,
+            })
+        })
     }
 
     /// The mined path count includes both sides of each rename. When that count

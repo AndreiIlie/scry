@@ -484,6 +484,38 @@ fn a_repository_with_too_few_fixes_is_prepared_after_one_training() -> Result<()
 }
 
 #[test]
+fn a_clone_without_old_file_contents_is_prepared_without_a_ranker() -> Result<()> {
+    for rename in [false, true] {
+        let mut f = history()?;
+        if rename {
+            // Git reads both files to pair them, so listing this fix's changes fails first.
+            fs::remove_file(f.repo.join("w03x/d.txt"))?;
+            f.write("w03x/e.txt", b"w03x plainly")?;
+            f.commit(2, "Rename the w03x notes")?;
+        }
+        let origin = format!("file://{}", f.repo.display());
+        let clone = f.repo.with_file_name("partial");
+        f.git(&["config", "uploadpack.allowFilter", "true"], 2)?;
+        let path = clone.to_str().unwrap();
+        f.git(&["clone", "--filter=blob:none", &origin, path], 2)?;
+        f.repo = clone;
+
+        let documents = AtomicUsize::new(0);
+        let error = init(&f, Init::Foreground, FakeEncoder::new(&documents)).unwrap_err();
+        assert!(format!("{error:#}").contains("missing Git blob"));
+        let first = locate(&f, QUERY, false, Ok(FakeEncoder::new(&documents)), |job| {
+            let (_, err) = run(&f, &job, FakeEncoder::new(&documents))?;
+            assert!(err.contains("scry: ranker not trained: "), "{err}");
+            Ok(())
+        })?;
+        assert!(first.started);
+        assert!(!data_file(&f, "ranker.json")?.exists());
+        assert_ne!(full(&f, &documents)?, first.out);
+    }
+    Ok(())
+}
+
+#[test]
 fn an_interrupted_job_keeps_its_files_and_the_next_lookup_continues() -> Result<()> {
     let f = history()?;
     for n in 0..100 {

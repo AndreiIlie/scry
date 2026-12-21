@@ -18,7 +18,7 @@ pub use warmup::{BACKGROUND_CHILD_FLAG, BackgroundJob, KEEP_RANKER_FLAG};
 use std::{collections::HashSet, io::Write, path::Path};
 
 use anyhow::{Context, Error, Result, ensure};
-use git::{Entry, Repository, WorktreeChanges};
+use git::{Entry, MissingBlob, Repository, WorktreeChanges};
 use ndarray::Array2;
 use rank::{Lookup, RankedPath};
 use rusqlite::Connection;
@@ -301,7 +301,8 @@ pub enum Init {
     Background,
     /// Continue a warm-up whose lock this process received as its standard input,
     /// encoding and training at the commit whose history and index it prepared.
-    /// `keep_ranker` skips training that already finished for the loaded model.
+    /// `keep_ranker` skips training that already finished for the loaded model, and
+    /// accepts a history whose old files Git lacks as one that cannot train.
     BackgroundChild { head: String, keep_ranker: bool },
 }
 
@@ -425,7 +426,7 @@ fn prepare(
     if !trained {
         let mut training = Progress::new("training", "cases");
         training.report(&mut err, 0, DEFAULT_TRAIN_MAX_CASES)?;
-        train_and_record(
+        let trained = train_and_record(
             repo,
             data_dir,
             db,
@@ -433,8 +434,16 @@ fn prepare(
             encoder,
             DEFAULT_TRAIN_MAX_CASES,
             |cases| training.report(&mut err, cases, DEFAULT_TRAIN_MAX_CASES),
-        )?
-        .write(out)?;
+        );
+        match (trained, encoder.model_key()) {
+            // Trying again cannot help until the old files are fetched, so a lookup's job
+            // leaves the repository prepared without a ranker, as with too few cases.
+            (Err(error), Some(model)) if keep_ranker && error.is::<MissingBlob>() => {
+                SemanticCache::open_at(repo, data_dir)?.set_prepared(model)?;
+                writeln!(err, "scry: ranker not trained: {}", one_line(&error))?;
+            }
+            (trained, _) => trained?.write(out)?,
+        }
     }
     writeln!(err, "scry: ready")?;
     Ok(())

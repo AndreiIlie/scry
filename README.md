@@ -80,7 +80,7 @@ A lookup never waits for a long preparation:
 
 - What is left to encode includes uncommitted edits. Their vectors are stored too, so an edit is encoded once, and not again when the same bytes are committed.
 - One process at a time prepares a repository, at the lowest CPU priority. It stores encoded files as it goes, and if it is interrupted, a later lookup continues from there. Its log is `warmup.log` in the repository's data folder.
-- A repository with too few past fixes to train counts as prepared once training has been tried.
+- A repository with too few past fixes to train counts as prepared once training has been tried. So does one whose old file contents Git lacks, such as a `--filter=blob:none` clone. Run `scry init` after fetching them to train the ranker.
 - A five-signal answer prints `scry: warming up; ranked by text and Git history until it finishes` to stderr, followed by the reason when the last attempt failed or the model did not load. Stdout keeps its format.
 - A missing runtime or model never fails a lookup. Each lookup tries the preparation again, so fixing the cause is enough.
 

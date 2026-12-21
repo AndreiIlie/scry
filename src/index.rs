@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::git::{Change, Repository, TreeDelta, WorktreeChanges};
+use crate::git::{Change, MissingBlob, Repository, TreeDelta, WorktreeChanges};
 
 pub(super) fn create_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -97,9 +97,7 @@ pub(super) fn refresh<'a>(
         }
         ensure!(
             worktree.is_some_and(|paths| paths.contains_key(&entry.path)),
-            "missing Git blob {} for {}",
-            entry.oid,
-            String::from_utf8_lossy(&entry.path)
+            MissingBlob::new(entry)
         );
         complete = false;
         Ok(())

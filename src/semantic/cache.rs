@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use super::{ChunkEmbedding, FileChunks, SemanticEncoder};
 use crate::{
     chunk::chunk_file,
-    git::{Change, Entry, Repository, WorktreeChanges, blob_oid},
+    git::{Change, Entry, MissingBlob, Repository, WorktreeChanges, blob_oid},
     store,
 };
 
@@ -348,13 +348,7 @@ fn read_files(
         }
     }
     repo.read_blobs(committed.into_iter(), |entry, contents| {
-        let bytes = contents.with_context(|| {
-            format!(
-                "missing Git blob {} for {}",
-                entry.oid,
-                String::from_utf8_lossy(&entry.path)
-            )
-        })?;
+        let bytes = contents.ok_or_else(|| MissingBlob::new(entry))?;
         visit(entry, bytes)
     })
 }
