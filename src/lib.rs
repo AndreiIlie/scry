@@ -18,7 +18,7 @@ pub use warmup::{BACKGROUND_CHILD_FLAG, BackgroundJob, KEEP_RANKER_FLAG};
 use std::{collections::HashSet, io::Write, path::Path};
 
 use anyhow::{Context, Error, Result, ensure};
-use git::{Entry, Repository};
+use git::{Entry, Repository, WorktreeChanges};
 use ndarray::Array2;
 use rank::{Lookup, RankedPath};
 use rusqlite::Connection;
@@ -319,11 +319,14 @@ pub fn run_init<E: SemanticEncoder>(
     if let Init::BackgroundChild { head, keep_ranker } = &mode {
         let result = load_encoder().and_then(|encoder| {
             let mut db = store::open_at(repo, data_dir)?;
+            let changes = repo.worktree_changes(head)?;
+            let committed = available_files(repo, head, &changes)?;
             prepare(
                 repo,
                 data_dir,
                 &mut db,
                 head,
+                (changes, committed),
                 &encoder,
                 *keep_ranker,
                 out,
@@ -355,7 +358,8 @@ pub fn run_init<E: SemanticEncoder>(
     writeln!(err, "scry: reading Git history")?;
     let head = repo.head()?;
     store::mine(&mut db, repo, &head)?;
-    let committed = rank::index_head(repo, &mut db, &head)?;
+    let changes = repo.worktree_changes(&head)?;
+    let committed = rank::index_head(repo, &mut db, &head, &changes)?;
     writeln!(err, "scry: indexing {} files", committed.len())?;
     if matches!(mode, Init::Background) {
         let log = warmup.detach(repo, data_dir, &head, false)?;
@@ -367,19 +371,28 @@ pub fn run_init<E: SemanticEncoder>(
         return Ok(());
     }
     prepare(
-        repo, data_dir, &mut db, &head, &encoder, false, out, &mut err,
+        repo,
+        data_dir,
+        &mut db,
+        &head,
+        (changes, committed),
+        &encoder,
+        false,
+        out,
+        &mut err,
     )?;
     drop(warmup);
     Ok(())
 }
 
-/// Encode what HEAD and the working tree still lack, then train.
+/// Encode what `files`, the working tree's changes and HEAD's files, still lack, then train.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     repo: &Repository,
     data_dir: &Path,
     db: &mut Connection,
     head: &str,
+    files: (WorktreeChanges, Vec<Entry>),
     encoder: &dyn SemanticEncoder,
     keep_ranker: bool,
     out: impl Write,
@@ -387,9 +400,8 @@ fn prepare(
 ) -> Result<()> {
     let mut trained = false;
     if let Some(model) = encoder.model_key() {
-        let changes = repo.worktree_changes(head)?;
+        let (changes, committed) = files;
         let edits = Edits::new(&changes, head);
-        let committed = available_files(repo, head, |path| changes.contains_key(path))?;
         let mut cache = SemanticCache::open_at(repo, data_dir)?;
         let mut missing = cache.missing(model, committed.iter().chain(edits.entries()))?;
         // An edit that only restores or re-modes a file stands for its committed blob.
@@ -428,18 +440,16 @@ fn prepare(
     Ok(())
 }
 
-/// The blobs of `head`, all but those Git lacks, which only a changed or sparse path of
-/// the working tree may be.
-fn available_files(
-    repo: &Repository,
-    head: &str,
-    changed: impl Fn(&[u8]) -> bool,
-) -> Result<Vec<Entry>> {
+/// HEAD's files as `rank::index_head` lists them: all but those Git lacks, which only a
+/// changed or sparse path of the working tree may be.
+fn available_files(repo: &Repository, head: &str, changes: &WorktreeChanges) -> Result<Vec<Entry>> {
     let mut files = repo.tree(head)?;
     files.retain(|entry| entry.is_blob);
     let mut missing = HashSet::new();
     repo.read_blobs(
-        files.iter().filter(|entry| changed(&entry.path)),
+        files
+            .iter()
+            .filter(|entry| changes.contains_key(&entry.path)),
         |entry, bytes| {
             if bytes.is_none() {
                 missing.insert(entry.path.clone());

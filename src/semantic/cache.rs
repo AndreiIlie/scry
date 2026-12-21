@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -117,22 +121,31 @@ impl SemanticCache {
 
     /// The entries without stored vectors, found without reading any vectors.
     pub fn missing<'a>(
-        &mut self,
+        &self,
         model: &str,
         entries: impl Iterator<Item = &'a Entry>,
     ) -> Result<Vec<&'a Entry>> {
-        let mut missing = Vec::new();
-        let tx = self.0.transaction()?;
-        let mut stored = tx.prepare(
-            "SELECT 1 FROM semantic_files WHERE model_key = ? AND path = ? AND blob_oid = ?",
-        )?;
-        for entry in entries {
-            if !stored.exists(params![model, entry.path, entry.oid])? {
-                missing.push(entry);
+        let mut missing: Vec<_> = entries.collect();
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+        let mut lacking: HashMap<&[u8], Vec<&str>> = HashMap::new();
+        for entry in &missing {
+            lacking.entry(&entry.path).or_default().push(&entry.oid);
+        }
+        // A key search loads the vectors of every row it compares, while a scan reads only
+        // the keys. The unary plus keeps SQLite from searching.
+        let mut stored = self
+            .0
+            .prepare("SELECT path, blob_oid FROM semantic_files WHERE +model_key = ?")?;
+        let mut rows = stored.query([model])?;
+        while let Some(row) = rows.next()? {
+            if let Some(oids) = lacking.get_mut(row.get_ref(0)?.as_blob()?) {
+                let stored = row.get_ref(1)?.as_str()?;
+                oids.retain(|oid| *oid != stored);
             }
         }
-        drop(stored);
-        tx.commit()?;
+        missing.retain(|entry| lacking[entry.path.as_slice()].contains(&entry.oid.as_str()));
         Ok(missing)
     }
 
@@ -411,5 +424,62 @@ impl<'a, K, F: FnMut(Vec<(K, FileChunks)>) -> Result<()>> DocumentBatch<'a, K, F
             })
             .collect();
         (self.publish)(files)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::process::Command;
+
+    use ndarray::Array2;
+
+    use super::*;
+
+    /// Bytes this thread has read. SQLite's own page counts leave out large values.
+    fn bytes_read() -> Result<usize> {
+        let io = std::fs::read_to_string("/proc/thread-self/io")?;
+        let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+        Ok(count.context("missing rchar")?.parse()?)
+    }
+
+    #[test]
+    fn finding_missing_files_reads_no_vectors() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let dir = fixture.path().join("repo");
+        ensure!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&dir)
+                .status()?
+                .success()
+        );
+        let repo = Repository::open(&dir)?;
+        let data = fixture.path().join("data");
+        let entry = |n: usize, oid: &str| Entry {
+            path: format!("file{n:02}").into_bytes(),
+            oid: oid.to_owned(),
+            is_blob: true,
+        };
+        let vectors = || FileChunks {
+            chunks: vec![ChunkEmbedding::from_f32(&Array2::zeros((400, 128)))],
+        };
+        let size = vectors().encode()?.len();
+        let files: Vec<_> = (0..40)
+            .map(|n| ((entry(n, "old").path, "old".to_owned()), vectors()))
+            .collect();
+        SemanticCache::open_at(&repo, &data)?.put_many("model", &files)?;
+
+        let cache = SemanticCache::open_at(&repo, &data)?;
+        let mut entries: Vec<_> = (0..40).map(|n| entry(n, "old")).collect();
+        entries.extend([entry(3, "new"), entry(40, "old")]);
+        let before = bytes_read()?;
+        let missing = cache.missing("model", entries.iter())?;
+        let read = bytes_read()? - before;
+        let missing: Vec<_> = missing.iter().map(|e| (&*e.path, &*e.oid)).collect();
+        assert_eq!(missing, [(&b"file03"[..], "new"), (b"file40", "old")]);
+
+        assert!(read < size, "read {read} bytes");
+        assert_eq!(cache.missing("other", entries.iter())?.len(), entries.len());
+        Ok(())
     }
 }

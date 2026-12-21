@@ -562,10 +562,9 @@ fn a_prepared_repository_falls_back_when_its_model_fails_or_changes() -> Result<
 #[test]
 fn the_cli_answers_without_a_runtime_and_keeps_retrying_in_the_background() -> Result<()> {
     let f = history()?;
-    let expected = five_signals(&f)?;
     let hf = f.home.join("hf");
     let missing = f.home.join("missing-runtime.so");
-    let mut notices = Vec::new();
+    let (mut results, mut notices) = (Vec::new(), Vec::new());
     for _ in 0..2 {
         let log = data_file(&f, "warmup.log")?;
         let _ = fs::remove_file(&log);
@@ -579,7 +578,7 @@ fn the_cli_answers_without_a_runtime_and_keeps_retrying_in_the_background() -> R
             .output()?;
         let notice = String::from_utf8(output.stderr)?;
         assert!(output.status.success(), "{notice}");
-        assert_eq!(String::from_utf8(output.stdout)?, expected);
+        results.push(String::from_utf8(output.stdout)?);
         notices.push(notice);
 
         // The job holds the lock until it exits.
@@ -593,6 +592,9 @@ fn the_cli_answers_without_a_runtime_and_keeps_retrying_in_the_background() -> R
         assert!(log.contains("missing-runtime.so"), "{log}");
         assert!(!hf.exists());
     }
+    // Asked only now, so that the first command above read the history itself.
+    let expected = five_signals(&f)?;
+    assert_eq!(results, [expected.as_str(), &expected]);
     assert_eq!(notices[0].trim_end(), NOTICE);
     let reason = format!("{NOTICE}; last attempt failed: ");
     assert!(notices[1].starts_with(&reason), "{}", notices[1]);

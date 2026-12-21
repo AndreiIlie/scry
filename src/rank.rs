@@ -351,9 +351,13 @@ fn top_paths(scores: &Scores, weights: Option<&Weights>) -> Vec<RankedPath> {
 
 /// Refresh HEAD's history-match and file index as a lookup does, in one
 /// transaction, and list the committed files a semantic lookup reads.
-pub(crate) fn index_head(repo: &Repository, db: &mut Connection, head: &str) -> Result<Vec<Entry>> {
-    let changes = repo.worktree_changes(head)?;
-    refreshed(repo, db, head, &changes, |files| committed_files(files))
+pub(crate) fn index_head(
+    repo: &Repository,
+    db: &mut Connection,
+    head: &str,
+    changes: &WorktreeChanges,
+) -> Result<Vec<Entry>> {
+    refreshed(repo, db, head, changes, |files| committed_files(files))
 }
 
 /// Refresh HEAD's history-match and file index in one transaction and read the

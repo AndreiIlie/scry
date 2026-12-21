@@ -190,6 +190,8 @@ impl Repository {
         let mut child = self
             .git
             .command(&[
+                "-c",
+                "advice.graftFileDeprecated=false", // GIT_GRAFT_FILE below triggers this hint.
                 "log",
                 "--stdin",
                 "-z",
