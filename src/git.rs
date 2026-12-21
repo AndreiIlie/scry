@@ -3,14 +3,18 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     io::{self, BufRead, Read, Write},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str,
     sync::LazyLock,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug)]
 pub struct Repository {
@@ -173,56 +177,57 @@ impl Repository {
         Ok(str::from_utf8(&out)?.trim_end().to_owned())
     }
 
-    pub fn commit(&self, hash: &str) -> Result<Commit> {
-        let raw = self.git.run(&["cat-file", "commit", hash])?;
-        let end = raw
-            .windows(2)
-            .position(|w| w == b"\n\n")
-            .context("missing commit headers")?;
-        let mut parents = Vec::new();
-        let mut committed_at = None;
-        let mut encoded = false;
-        for line in raw[..end].split(|b| *b == b'\n') {
-            if let Some(parent) = line.strip_prefix(b"parent ") {
-                parents.push(str::from_utf8(parent)?.to_owned());
-            } else if let Some(committer) = line.strip_prefix(b"committer ") {
-                let time = committer
-                    .rsplit(|b| *b == b' ')
-                    .nth(1)
-                    .context("missing committer time")?;
-                committed_at = Some(str::from_utf8(time)?.parse()?);
-            } else if line.starts_with(b"encoding ") {
-                encoded = true;
-            }
-        }
-        let message = if encoded {
-            let out = self.git.run(&[
+    /// Stream the starting commits and their ancestors, each with the paths it changed
+    /// against its first parent. A root commit lists its whole tree, and a rename lists
+    /// both names. Every commit other than a start follows at least one of its children.
+    pub fn read_history(
+        &self,
+        starts: &[String],
+        visit: impl FnMut(Commit, Vec<Vec<u8>>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let mut child = self
+            .git
+            .command(&[
                 "log",
-                "-1",
+                "--stdin",
                 "-z",
-                "--no-patch",
+                "--name-only",
+                "--root",
+                "--diff-merges=first-parent",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-O/dev/null", // Cancel diff.orderFile.
                 "--no-notes",
                 "--no-decorate",
                 "--no-show-signature",
                 "--encoding=UTF-8",
-                "--format=%B",
-                hash,
-                "--",
-            ])?;
-            String::from_utf8_lossy(
-                out.strip_suffix(&[0])
-                    .context("missing message terminator")?,
-            )
-            .into_owned()
-        } else {
-            String::from_utf8_lossy(&raw[end + 2..]).into_owned()
-        };
-        Ok(Commit {
-            hash: hash.to_owned(),
-            parents,
-            committed_at: committed_at.context("missing committer")?,
-            message,
-        })
+                "--format=format:%H%x00%P%x00%ct%x00%B%x00",
+            ])
+            .env("GIT_GRAFT_FILE", "/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("starting git log")?;
+        let result = (|| {
+            // Git reads every start before writing, so closing stdin first cannot deadlock.
+            let mut input = io::BufWriter::new(child.stdin.take().unwrap());
+            for start in starts {
+                writeln!(input, "{start}")?;
+            }
+            input.flush()?;
+            drop(input);
+            read_commits(io::BufReader::new(child.stdout.take().unwrap()), visit)
+        })();
+        if !matches!(result, Ok(ControlFlow::Continue(()))) {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        if result?.is_continue() {
+            ensure!(status.success(), "git log exited with {status}");
+        }
+        Ok(())
     }
 
     /// Ask Git for its terminal trailer block, including continuation lines.
@@ -326,28 +331,6 @@ impl Repository {
             "git cat-file --batch exited with {status}"
         );
         Ok(())
-    }
-
-    /// Both names of a rename count as touched. Only tree objects are needed.
-    pub fn touched_paths(&self, parent: Option<&str>, tip: &str) -> Result<Vec<Vec<u8>>> {
-        let names = match parent {
-            Some(base) => self.git.run(&[
-                "diff-tree",
-                "-r",
-                "--name-only",
-                "--no-commit-id",
-                "--no-renames",
-                "--ignore-submodules=none",
-                "-z",
-                base,
-                tip,
-                "--",
-            ])?,
-            None => self
-                .git
-                .run(&["ls-tree", "-r", "-z", "--full-tree", "--name-only", tip])?,
-        };
-        Ok(nul_fields(&names).map(<[u8]>::to_vec).collect())
     }
 
     /// Compare complete trees, including across branches. None denotes the empty tree.
@@ -602,4 +585,65 @@ fn review_field(line: &str) -> Option<bool> {
 
 fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|b| *b == 0).filter(|field| !field.is_empty())
+}
+
+/// Read a NUL-terminated field without its terminator. Returns false at the end of input.
+fn read_field(input: &mut impl BufRead, field: &mut Vec<u8>) -> Result<bool> {
+    field.clear();
+    if input.read_until(0, field)? == 0 {
+        return Ok(false);
+    }
+    ensure!(field.pop() == Some(0), "truncated git log output");
+    Ok(true)
+}
+
+/// Parse `git log -z --name-only` records whose format ends each header field with a NUL.
+fn read_commits(
+    mut input: impl BufRead,
+    mut visit: impl FnMut(Commit, Vec<Vec<u8>>) -> Result<ControlFlow<()>>,
+) -> Result<ControlFlow<()>> {
+    let mut field = Vec::new();
+    while read_field(&mut input, &mut field)? {
+        let hash = str::from_utf8(&field)?.to_owned();
+        let mut header = |name| {
+            ensure!(
+                read_field(&mut input, &mut field)?,
+                "git log output ends before the {name} of {hash}"
+            );
+            Ok(String::from_utf8_lossy(&field).into_owned())
+        };
+        let parents = header("parents")?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let committed_at = match header("commit time")?.as_str() {
+            "" => 0, // Git prints nothing for a malformed date.
+            time => time.parse()?,
+        };
+        let message = header("message")?;
+
+        // A newline introduces the paths. A bare NUL separates a commit that has none.
+        let mut paths = Vec::new();
+        match input.fill_buf()?.first() {
+            None => {}
+            Some(0) => input.consume(1),
+            Some(b'\n') => {
+                input.consume(1);
+                while read_field(&mut input, &mut field)? && !field.is_empty() {
+                    paths.push(field.clone());
+                }
+            }
+            Some(_) => bail!("unexpected git log output after the message of {hash}"),
+        }
+        let commit = Commit {
+            hash,
+            parents,
+            committed_at,
+            message,
+        };
+        if visit(commit, paths)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
 }

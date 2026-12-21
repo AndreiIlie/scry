@@ -1,12 +1,13 @@
 use std::{
     collections::HashSet,
     env, fs, io,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     process, thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
@@ -187,21 +188,18 @@ fn reconcile_shallow_roots(db: &Connection, shallow: &HashSet<String>) -> Result
     Ok(())
 }
 
-/// A cached commit and its entire ancestry become visible together.
-pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let shallow = repo.shallow_roots()?;
-    reconcile_shallow_roots(&tx, &shallow)?;
-    let mut pending = vec![tip.to_owned()];
+/// Add the commits Git must read before this hash's ancestry is complete.
+fn require(db: &Connection, hash: String, needed: &mut HashSet<String>) -> Result<()> {
+    let mut pending = vec![hash];
     while let Some(hash) = pending.pop() {
-        let refresh_root: Option<bool> = tx
+        let refresh_root: Option<bool> = db
             .prepare_cached("DELETE FROM stale_ancestry WHERE hash = ? RETURNING refresh_root")?
             .query_row([&hash], |row| row.get(0))
             .optional()?;
         match refresh_root {
             Some(false) => {
                 // This commit's facts are complete. Follow its already cached edges.
-                let mut parents = tx.prepare_cached(
+                let mut parents = db.prepare_cached(
                     "SELECT parent_hash FROM commit_parents WHERE commit_hash = ?",
                 )?;
                 for parent in parents.query_map([&hash], |row| row.get::<_, String>(0))? {
@@ -210,37 +208,79 @@ pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
                 continue;
             }
             Some(true) => {
-                tx.execute("DELETE FROM commit_paths WHERE commit_hash = ?", [&hash])?;
-                tx.execute("DELETE FROM commit_parents WHERE commit_hash = ?", [&hash])?;
+                db.execute("DELETE FROM commit_paths WHERE commit_hash = ?", [&hash])?;
+                db.execute("DELETE FROM commit_parents WHERE commit_hash = ?", [&hash])?;
             }
-            None if cached(&tx, &hash)? => continue,
+            None if cached(db, &hash)? => continue,
             None => {}
         }
-        let mut commit = repo.commit(&hash)?;
-        if shallow.contains(&hash) {
-            commit.parents.clear();
-        }
-        let touched = repo.touched_paths(commit.parents.first().map(String::as_str), &hash)?;
-        tx.prepare_cached(
-            "INSERT OR IGNORE INTO commits(hash, committed_at, message) VALUES (?, ?, ?)",
-        )?
-        .execute(params![hash, commit.committed_at, commit.message])?;
-        let mut paths = tx.prepare_cached(
-            "INSERT OR IGNORE INTO commit_paths(commit_hash, path) VALUES (?, ?)",
-        )?;
-        for path in touched {
-            paths.execute(params![hash, path])?;
-        }
-        let mut parents = tx.prepare_cached(
-            "INSERT INTO commit_parents(commit_hash, position, parent_hash) VALUES (?, ?, ?)",
-        )?;
-        for (position, parent) in (0_i64..).zip(commit.parents) {
-            parents.execute(params![hash, position, parent])?;
-            pending.push(parent);
-        }
+        needed.insert(hash);
     }
-    tx.commit()?;
     Ok(())
+}
+
+fn insert_commit(db: &Connection, commit: &Commit, touched: &[Vec<u8>]) -> Result<()> {
+    db.prepare_cached(
+        "INSERT OR IGNORE INTO commits(hash, committed_at, message) VALUES (?, ?, ?)",
+    )?
+    .execute(params![commit.hash, commit.committed_at, commit.message])?;
+    let mut paths =
+        db.prepare_cached("INSERT OR IGNORE INTO commit_paths(commit_hash, path) VALUES (?, ?)")?;
+    for path in touched {
+        paths.execute(params![commit.hash, path])?;
+    }
+    let mut parents = db.prepare_cached(
+        "INSERT INTO commit_parents(commit_hash, position, parent_hash) VALUES (?, ?, ?)",
+    )?;
+    for (position, parent) in (0_i64..).zip(&commit.parents) {
+        parents.execute(params![commit.hash, position, parent])?;
+    }
+    Ok(())
+}
+
+/// A cached commit and its entire ancestry become visible together.
+pub fn mine(db: &mut Connection, repo: &Repository, tip: &str) -> Result<()> {
+    mine_with(db, repo, tip, || repo.shallow_roots())
+}
+
+fn mine_with(
+    db: &mut Connection,
+    repo: &Repository,
+    tip: &str,
+    mut shallow_roots: impl FnMut() -> Result<HashSet<String>>,
+) -> Result<()> {
+    loop {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let shallow = shallow_roots()?;
+        reconcile_shallow_roots(&tx, &shallow)?;
+        let mut needed = HashSet::new();
+        require(&tx, tip.to_owned(), &mut needed)?;
+        if !needed.is_empty() {
+            let starts: Vec<_> = needed.iter().cloned().collect();
+            repo.read_history(&starts, |commit, touched| {
+                if needed.remove(&commit.hash) {
+                    insert_commit(&tx, &commit, &touched)?;
+                    for parent in commit.parents {
+                        require(&tx, parent, &mut needed)?;
+                    }
+                }
+                Ok(if needed.is_empty() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            })?;
+            if let Some(hash) = needed.iter().next() {
+                bail!("git log did not return commit {hash}");
+            }
+            // Git reads the shallow file itself. Start again if it changed in between.
+            if shallow_roots()? != shallow {
+                continue;
+            }
+        }
+        tx.commit()?;
+        return Ok(());
+    }
 }
 
 /// Bind ?1 to the mined revision. Both selection and scoring use this inclusive walk.
