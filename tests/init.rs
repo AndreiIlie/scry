@@ -2,44 +2,54 @@
 mod common;
 
 use std::{
-    fs, io,
-    process::{Command, Output},
+    fs,
+    path::PathBuf,
+    process::Command,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use common::Fixture;
 use ndarray::{Array2, array};
-use scry::{Init, git::Repository, semantic::SemanticEncoder};
+use rusqlite::Connection;
+use scry::{
+    BackgroundJob, Init,
+    git::Repository,
+    semantic::{DisabledEncoder, SemanticEncoder},
+};
 
 const START: i64 = 978_307_200; // 2001-01-01T00:00:00Z
 
 type Hook<'a> = Box<dyn FnOnce() + Send + 'a>;
 
-/// Counts encoded documents and runs `during` inside its first document batch.
+/// Counts encoded documents, runs `during` inside its first document batch and fails
+/// after `batches` of them.
 struct FakeEncoder<'a> {
+    model: &'static str,
     documents: &'a AtomicUsize,
     during: Mutex<Option<Hook<'a>>>,
+    batches: AtomicUsize,
 }
 
 impl<'a> FakeEncoder<'a> {
     fn new(documents: &'a AtomicUsize) -> Self {
         Self {
+            model: "fake-model",
             documents,
             during: Mutex::new(None),
+            batches: AtomicUsize::new(usize::MAX),
         }
     }
 }
 
 impl SemanticEncoder for FakeEncoder<'_> {
     fn model_key(&self) -> Option<&str> {
-        Some("fake-model")
+        Some(self.model)
     }
 
     fn encode_query(&self, _: &str) -> Result<Array2<f32>> {
@@ -50,6 +60,10 @@ impl SemanticEncoder for FakeEncoder<'_> {
         if let Some(during) = self.during.lock().unwrap().take() {
             during();
         }
+        ensure!(
+            self.batches.fetch_sub(1, Ordering::SeqCst) > 0,
+            "encoder\nstopped"
+        );
         self.documents.fetch_add(texts.len(), Ordering::SeqCst);
         Ok(texts.iter().map(|_| array![[1., 0.]]).collect())
     }
@@ -118,34 +132,95 @@ fn init(f: &Fixture, mode: Init, encoder: impl SemanticEncoder) -> Result<(Strin
     Ok((String::from_utf8(out)?, String::from_utf8(err)?))
 }
 
-/// Locate's stdout and stderr, and whether it loaded the full encoder.
+/// What a lookup printed, and whether it loaded the encoder and started a job.
+#[derive(Debug, PartialEq)]
+struct Located {
+    out: String,
+    err: String,
+    loaded: bool,
+    started: bool,
+}
+
 fn locate(
     f: &Fixture,
     query: &str,
     json: bool,
-    check_runtime: impl FnOnce() -> Result<()>,
-    encoder: impl SemanticEncoder,
-) -> Result<(String, String, bool)> {
+    encoder: Result<FakeEncoder>,
+    start: impl FnOnce(BackgroundJob) -> Result<()>,
+) -> Result<Located> {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let loaded = AtomicBool::new(false);
+    let (loaded, started) = (AtomicBool::new(false), AtomicBool::new(false));
     scry::run_locate_command(
         &Repository::open(&f.repo)?,
         &f.data_root(),
         query,
         json,
-        check_runtime,
         || {
             loaded.store(true, Ordering::SeqCst);
-            Ok(encoder)
+            encoder
+        },
+        |job| {
+            started.store(true, Ordering::SeqCst);
+            start(job)
         },
         &mut out,
         &mut err,
     )?;
-    Ok((
-        String::from_utf8(out)?,
-        String::from_utf8(err)?,
-        loaded.into_inner(),
-    ))
+    Ok(Located {
+        out: String::from_utf8(out)?,
+        err: String::from_utf8(err)?,
+        loaded: loaded.into_inner(),
+        started: started.into_inner(),
+    })
+}
+
+const QUERY: &str = "w03x repaired";
+
+/// The lookup of a repository that must already have its full ranking.
+fn full(f: &Fixture, documents: &AtomicUsize) -> Result<String> {
+    let found = locate(f, QUERY, false, Ok(FakeEncoder::new(documents)), |_| {
+        bail!("a prepared repository started a job")
+    })?;
+    assert_eq!(found.err, "");
+    assert!(found.loaded && !found.started);
+    Ok(found.out)
+}
+
+/// The five-signal output, ranked without touching any stored vectors.
+fn five_signals(f: &Fixture) -> Result<String> {
+    let mut out = Vec::new();
+    scry::run_locate(
+        &Repository::open(&f.repo)?,
+        &f.data_root(),
+        QUERY,
+        &DisabledEncoder,
+        &mut out,
+    )?;
+    Ok(String::from_utf8(out)?)
+}
+
+/// Do a started job's work in this process.
+fn run(f: &Fixture, job: &BackgroundJob, encoder: FakeEncoder) -> Result<(String, String)> {
+    let head = job.head().to_owned();
+    init(
+        f,
+        Init::BackgroundChild {
+            head,
+            keep_ranker: true,
+        },
+        encoder,
+    )
+}
+
+fn data_file(f: &Fixture, name: &str) -> Result<PathBuf> {
+    Ok(scry::store::repo_data_dir(&Repository::open(&f.repo)?, &f.data_root())?.join(name))
+}
+
+/// About `chunks` text chunks.
+fn text(word: &str, chunks: usize) -> Vec<u8> {
+    format!("{word} ")
+        .repeat(chunks * 1900 / (word.len() + 1))
+        .into_bytes()
 }
 
 const NOTICE: &str = "scry: warming up; ranked by text and Git history until it finishes";
@@ -182,74 +257,37 @@ fn init_reports_progress_trains_and_leaves_no_committed_file_to_encode() -> Resu
     assert_eq!(model["model_key"], "fake-model");
 
     let encoded = documents.load(Ordering::SeqCst);
-    let (out, err, loaded) = locate(
-        &f,
-        "w03x repaired",
-        false,
-        || bail!("no runtime check"),
-        FakeEncoder::new(&documents),
-    )?;
-    assert!(loaded);
-    assert_eq!(err, "");
+    let out = full(&f, &documents)?;
     assert!(out.lines().next().unwrap().ends_with("w03x/t.txt"), "{out}");
     assert_eq!(documents.load(Ordering::SeqCst), encoded);
     Ok(())
 }
 
-/// What a lookup, a broken runtime, the CLI and a second init saw during a warm-up.
+/// What lookups and a second init saw during a warm-up.
 struct During {
-    lexical: Result<(String, String, bool)>,
-    named: Result<(String, String, bool)>,
-    json: Result<(String, String, bool)>,
-    broken: Result<(String, String, bool)>,
-    cli: io::Result<Output>,
+    lexical: Result<Located>,
+    named: Result<Located>,
+    json: Result<Located>,
     second: Result<(String, String)>,
 }
 
 #[test]
-fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> Result<()> {
+fn lookups_during_a_warm_up_rank_by_five_signals_and_start_nothing() -> Result<()> {
     let f = history()?;
     let documents = AtomicUsize::new(0);
     let during = Mutex::new(None);
     let encoder = FakeEncoder::new(&documents);
     *encoder.during.lock().unwrap() = Some(Box::new(|| {
         let unused = AtomicUsize::new(0);
+        let look = |query, json| {
+            locate(&f, query, json, Ok(FakeEncoder::new(&unused)), |_| {
+                bail!("a warm-up is running")
+            })
+        };
         *during.lock().unwrap() = Some(During {
-            lexical: locate(
-                &f,
-                "w03x repaired",
-                false,
-                || Ok(()),
-                FakeEncoder::new(&unused),
-            ),
-            named: locate(
-                &f,
-                "w03x/d.txt repaired",
-                false,
-                || Ok(()),
-                FakeEncoder::new(&unused),
-            ),
-            json: locate(
-                &f,
-                "w03x repaired",
-                true,
-                || Ok(()),
-                FakeEncoder::new(&unused),
-            ),
-            broken: locate(
-                &f,
-                "w03x repaired",
-                false,
-                || bail!("broken runtime"),
-                FakeEncoder::new(&unused),
-            ),
-            cli: Command::new(env!("CARGO_BIN_EXE_scry"))
-                .env("HOME", &f.home)
-                .env("ORT_DYLIB_PATH", f.home.join("missing-runtime.so"))
-                .arg("--repo")
-                .arg(&f.repo)
-                .args(["locate", "w03x repaired"])
-                .output(),
+            lexical: look(QUERY, false),
+            named: look("w03x/d.txt repaired", false),
+            json: look(QUERY, true),
             second: init(&f, Init::Foreground, FakeEncoder::new(&unused)),
         });
     }));
@@ -259,95 +297,15 @@ fn lookups_during_a_warm_up_rank_without_the_encoder_but_check_the_runtime() -> 
         .into_inner()
         .unwrap()
         .expect("the warm-up encoded files");
-    let (out, err, loaded) = during.lexical?;
-    assert!(!loaded);
-    assert_eq!(err.trim_end(), NOTICE);
-    assert!(out.lines().next().unwrap().ends_with("w03x/t.txt"), "{out}");
-    let out = during.named?.0;
-    assert!(
-        out.lines().next().unwrap().ends_with("\tw03x/d.txt"),
-        "{out}"
-    );
-    let hits: Vec<serde_json::Value> = serde_json::from_str(&during.json?.0)?;
-    assert_eq!(hits[0]["path"], "w03x/t.txt");
-    assert_eq!(hits[0]["span"], top_span());
-    assert_eq!(during.broken.unwrap_err().to_string(), "broken runtime");
-    let cli = during.cli?;
-    let stderr = String::from_utf8(cli.stderr)?;
-    assert!(!cli.status.success());
-    assert!(stderr.contains("ORT_DYLIB_PATH"), "{stderr}");
-    assert!(stderr.contains("missing-runtime.so"), "{stderr}");
-    assert!(cli.stdout.is_empty());
-    let (out, err) = during.second?;
-    assert_eq!(out, "");
-    assert_eq!(
-        err.trim_end(),
-        "scry: a warm-up is already running for this repository"
-    );
-
-    let (_, err, loaded) = locate(
-        &f,
-        "w03x repaired",
-        false,
-        || bail!("no runtime check"),
-        FakeEncoder::new(&documents),
-    )?;
-    assert!(loaded);
-    assert_eq!(err, "");
-    Ok(())
-}
-
-#[test]
-fn overlapping_cold_lookups_encode_committed_files_once() -> Result<()> {
-    let f = &history()?;
-    let repo = Repository::open(&f.repo)?;
-    let documents = AtomicUsize::new(0);
-    let contender_documents = AtomicUsize::new(0);
-    let (encoding, started) = mpsc::channel();
-    let (release, resume) = mpsc::channel();
-    let encoder = FakeEncoder::new(&documents);
-    *encoder.during.lock().unwrap() = Some(Box::new(move || {
-        encoding.send(()).unwrap();
-        resume.recv_timeout(Duration::from_secs(10)).unwrap();
-    }));
-
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let (first_out, first_err, loaded) = thread::scope(|scope| -> Result<_> {
-        let mut first = None;
-        let contender = scry::run_locate_command(
-            &repo,
-            &f.data_root(),
-            "w03x repaired",
-            true,
-            || bail!("the contender already passed the initial warm-up probe"),
-            || {
-                // Start the holder after the contender passes the initial probe.
-                first = Some(scope.spawn(move || {
-                    locate(
-                        f,
-                        "w03x repaired",
-                        false,
-                        || bail!("no runtime check"),
-                        encoder,
-                    )
-                }));
-                started.recv()?;
-                Ok(FakeEncoder::new(&contender_documents))
-            },
-            &mut out,
-            &mut err,
-        );
-        let _ = release.send(());
-        contender?;
-        first
-            .expect("the contender loaded the encoder")
-            .join()
-            .unwrap()
-    })?;
-    assert!(loaded);
-    assert!(first_err.is_empty(), "{first_err}");
-    assert_eq!(String::from_utf8(err)?.trim_end(), NOTICE);
-    let hits: Vec<serde_json::Value> = serde_json::from_slice(&out)?;
+    let lexical = during.lexical?;
+    assert!(!lexical.loaded && !lexical.started);
+    assert_eq!(lexical.err.trim_end(), NOTICE);
+    let first = lexical.out.lines().next().unwrap();
+    assert!(first.ends_with("w03x/t.txt"), "{first}");
+    let named = during.named?.out;
+    let first = named.lines().next().unwrap();
+    assert!(first.ends_with("\tw03x/d.txt"), "{first}");
+    let hits: Vec<serde_json::Value> = serde_json::from_str(&during.json?.out)?;
     assert_eq!(hits[0]["path"], "w03x/t.txt");
     assert_eq!(hits[0]["span"], top_span());
     for hit in &hits {
@@ -356,19 +314,289 @@ fn overlapping_cold_lookups_encode_committed_files_once() -> Result<()> {
         let matches = path.ends_with("/t.txt") || path == "w03x/d.txt";
         assert_eq!(hit["span"].is_null(), !matches, "{hit}");
     }
-    assert_eq!(contender_documents.load(Ordering::SeqCst), 0);
-    assert_eq!(documents.load(Ordering::SeqCst), 25);
+    let (out, err) = during.second?;
+    assert_eq!(out, "");
+    assert_eq!(
+        err.trim_end(),
+        "scry: a warm-up is already running for this repository"
+    );
+    full(&f, &documents)?;
+    Ok(())
+}
 
-    let (warm_out, warm_err, loaded) = locate(
-        f,
-        "w03x repaired",
-        false,
-        || bail!("the cold holder should have released the lock"),
-        FakeEncoder::new(&documents),
+#[test]
+fn first_lookup_answers_from_five_signals_and_its_job_gives_the_ranking_of_init() -> Result<()> {
+    let prepared = history()?;
+    init(
+        &prepared,
+        Init::Foreground,
+        FakeEncoder::new(&AtomicUsize::new(0)),
     )?;
-    assert!(loaded);
-    assert!(warm_err.is_empty(), "{warm_err}");
-    assert_eq!(warm_out, first_out);
-    assert_eq!(documents.load(Ordering::SeqCst), 25);
+    let expected = full(&prepared, &AtomicUsize::new(0))?;
+
+    let f = history()?;
+    let documents = AtomicUsize::new(0);
+    let first = locate(&f, QUERY, false, Ok(FakeEncoder::new(&documents)), |job| {
+        let (out, _) = run(&f, &job, FakeEncoder::new(&documents))?;
+        assert!(out.contains("Status: trained"), "{out}");
+        Ok(())
+    })?;
+    assert!(first.started && !first.loaded);
+    assert_eq!(first.err.trim_end(), NOTICE);
+    assert_eq!(first.out, five_signals(&f)?);
+    assert_ne!(first.out, expected);
+
+    let encoded = documents.load(Ordering::SeqCst);
+    assert_eq!(full(&f, &documents)?, expected);
+
+    // A lookup that judged the repository unprepared can start a job after another finished.
+    let head = f.git(&["rev-parse", "HEAD"], 1)?;
+    let late = Init::BackgroundChild {
+        head,
+        keep_ranker: true,
+    };
+    let (out, err) = init(&f, late, FakeEncoder::new(&documents))?;
+    assert_eq!((out.as_str(), err.as_str()), ("", "scry: ready\n"));
+    assert_eq!(documents.load(Ordering::SeqCst), encoded);
+
+    // Repositories prepared before preparations were recorded have only their ranker.
+    Connection::open(data_file(&f, "semantic.sqlite3")?)?
+        .execute_batch("DROP TABLE preparation")?;
+    assert_eq!(full(&f, &documents)?, expected);
+    assert_eq!(documents.load(Ordering::SeqCst), encoded);
+    Ok(())
+}
+
+#[test]
+fn lookups_arriving_together_start_one_job() -> Result<()> {
+    const LOOKUPS: usize = 6;
+    let f = history()?;
+    let (documents, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let found = thread::scope(|scope| {
+        let lookups: Vec<_> = (0..LOOKUPS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let found = locate(&f, QUERY, false, Ok(FakeEncoder::new(&documents)), |_| {
+                        // Hold the job until every other lookup has answered.
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while finished.load(Ordering::SeqCst) < LOOKUPS - 1 {
+                            ensure!(Instant::now() < deadline, "another lookup waited");
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(())
+                    });
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    found
+                })
+            })
+            .collect();
+        lookups
+            .into_iter()
+            .map(|lookup| lookup.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
+    assert_eq!(found.iter().filter(|found| found.started).count(), 1);
+    for lookup in &found {
+        assert_eq!(lookup.err.trim_end(), NOTICE);
+        assert_eq!(lookup.out, found[0].out);
+    }
+    Ok(())
+}
+
+#[test]
+fn small_changes_are_encoded_once_before_answering() -> Result<()> {
+    let f = history()?;
+    let documents = AtomicUsize::new(0);
+    init(&f, Init::Foreground, FakeEncoder::new(&documents))?;
+    let newly_encoded = || -> Result<usize> {
+        let before = documents.load(Ordering::SeqCst);
+        full(&f, &documents)?;
+        Ok(documents.load(Ordering::SeqCst) - before)
+    };
+    // Many files can still be little code.
+    for n in 0..100 {
+        f.write(&format!("small/{n}.txt"), format!("tiny {n}").as_bytes())?;
+    }
+    f.commit(2, "small files")?;
+    assert_eq!([newly_encoded()?, newly_encoded()?], [100, 0]);
+
+    f.write("w03x/t.txt", b"w03x repaired again")?;
+    f.write("new.txt", b"untracked")?;
+    assert_eq!([newly_encoded()?, newly_encoded()?], [2, 0]);
+    f.commit(3, "commit the same bytes")?;
+    assert_eq!(newly_encoded()?, 0);
+    Ok(())
+}
+
+#[test]
+fn large_changes_answer_first_and_catch_up_without_retraining() -> Result<()> {
+    let f = history()?;
+    let documents = AtomicUsize::new(0);
+    init(&f, Init::Foreground, FakeEncoder::new(&documents))?;
+    let ranker = fs::read(data_file(&f, "ranker.json")?)?;
+    let catches_up = || -> Result<()> {
+        let before = documents.load(Ordering::SeqCst);
+        let found = locate(&f, QUERY, false, Ok(FakeEncoder::new(&documents)), |job| {
+            assert_eq!(documents.load(Ordering::SeqCst), before);
+            let (out, _) = run(&f, &job, FakeEncoder::new(&documents))?;
+            assert_eq!(out, "", "a catch-up trained again");
+            Ok(())
+        })?;
+        assert!(found.started && !found.loaded);
+        assert_eq!(found.err.trim_end(), NOTICE);
+        assert_eq!(found.out, five_signals(&f)?);
+        let encoded = documents.load(Ordering::SeqCst);
+        assert!(encoded > before);
+        full(&f, &documents)?;
+        assert_eq!(documents.load(Ordering::SeqCst), encoded);
+        Ok(())
+    };
+    f.write("committed.txt", &text("alpha", 100))?;
+    f.commit(2, "a large file")?;
+    catches_up()?;
+
+    f.write("committed.txt", &text("beta", 100))?;
+    f.write("untracked.txt", &text("gamma", 100))?;
+    catches_up()?;
+    let encoded = documents.load(Ordering::SeqCst);
+    f.commit(3, "commit the same bytes")?;
+    full(&f, &documents)?;
+    assert_eq!(documents.load(Ordering::SeqCst), encoded);
+    assert_eq!(fs::read(data_file(&f, "ranker.json")?)?, ranker);
+    Ok(())
+}
+
+#[test]
+fn a_repository_with_too_few_fixes_is_prepared_after_one_training() -> Result<()> {
+    let f = Fixture::new()?;
+    f.write("w03x.txt", b"w03x repaired")?;
+    f.commit(1, "initial")?;
+    let documents = AtomicUsize::new(0);
+    let first = locate(&f, QUERY, false, Ok(FakeEncoder::new(&documents)), |job| {
+        let (out, _) = run(&f, &job, FakeEncoder::new(&documents))?;
+        assert!(out.contains("Status: baseline fallback"), "{out}");
+        Ok(())
+    })?;
+    assert!(first.started);
+    assert!(!data_file(&f, "ranker.json")?.exists());
+    full(&f, &documents)?;
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_job_keeps_its_files_and_the_next_lookup_continues() -> Result<()> {
+    let f = history()?;
+    for n in 0..100 {
+        f.write(&format!("small/{n}.txt"), format!("tiny {n}").as_bytes())?;
+    }
+    f.commit(2, "small files")?;
+    let documents = AtomicUsize::new(0);
+    let first = locate(&f, QUERY, false, Ok(FakeEncoder::new(&documents)), |job| {
+        let encoder = FakeEncoder::new(&documents);
+        encoder.batches.store(1, Ordering::SeqCst);
+        assert!(run(&f, &job, encoder).is_err());
+        Ok(())
+    })?;
+    assert_eq!(first.err.trim_end(), NOTICE);
+    assert_eq!(documents.load(Ordering::SeqCst), 64);
+
+    // The failure explains the notice and does not stop another attempt.
+    let second = locate(&f, QUERY, false, Ok(FakeEncoder::new(&documents)), |job| {
+        let (_, err) = run(&f, &job, FakeEncoder::new(&documents))?;
+        assert!(err.contains("scry: encoding 0/61 files"), "{err}");
+        Ok(())
+    })?;
+    assert!(second.started);
+    assert_eq!(
+        second.err.trim_end(),
+        format!("{NOTICE}; last attempt failed: encoder stopped")
+    );
+    assert_eq!(second.out, first.out);
+    full(&f, &documents)?;
+    Ok(())
+}
+
+#[test]
+fn a_prepared_repository_falls_back_when_its_model_fails_or_changes() -> Result<()> {
+    let f = history()?;
+    let documents = AtomicUsize::new(0);
+    init(&f, Init::Foreground, FakeEncoder::new(&documents))?;
+    let expected = five_signals(&f)?;
+    let missing = locate(&f, QUERY, false, Err(anyhow!("no model")), |_| Ok(()))?;
+    assert!(missing.started);
+    assert_eq!(missing.err.trim_end(), format!("{NOTICE}; no model"));
+    assert_eq!(missing.out, expected);
+
+    let unstarted = locate(&f, QUERY, false, Err(anyhow!("no model")), |_| {
+        bail!("cannot start")
+    })?;
+    assert_eq!(
+        unstarted.err.trim_end(),
+        "scry: ranked by text and Git history alone: cannot start"
+    );
+    assert_eq!(unstarted.out, expected);
+
+    f.write("new.txt", b"small edit")?;
+    let encoder = FakeEncoder::new(&documents);
+    encoder.batches.store(0, Ordering::SeqCst);
+    let failing = locate(&f, QUERY, false, Ok(encoder), |_| Ok(()))?;
+    assert_eq!(failing.err.trim_end(), format!("{NOTICE}; encoder stopped"));
+
+    let other = || FakeEncoder {
+        model: "other-model",
+        ..FakeEncoder::new(&documents)
+    };
+    let changed = locate(&f, QUERY, false, Ok(other()), |job| {
+        let (out, _) = run(&f, &job, other())?;
+        assert!(out.contains("Status: trained"), "{out}");
+        Ok(())
+    })?;
+    assert!(changed.started);
+    assert_eq!(changed.err.trim_end(), NOTICE);
+    let after = locate(&f, QUERY, false, Ok(other()), |_| Ok(()))?;
+    assert!(!after.started);
+    assert_eq!(after.err, "");
+    Ok(())
+}
+
+#[test]
+fn the_cli_answers_without_a_runtime_and_keeps_retrying_in_the_background() -> Result<()> {
+    let f = history()?;
+    let expected = five_signals(&f)?;
+    let hf = f.home.join("hf");
+    let missing = f.home.join("missing-runtime.so");
+    let mut notices = Vec::new();
+    for _ in 0..2 {
+        let log = data_file(&f, "warmup.log")?;
+        let _ = fs::remove_file(&log);
+        let output = Command::new(env!("CARGO_BIN_EXE_scry"))
+            .env("HOME", &f.home)
+            .env("HF_HOME", &hf)
+            .env("ORT_DYLIB_PATH", &missing)
+            .arg("--repo")
+            .arg(&f.repo)
+            .args(["locate", QUERY])
+            .output()?;
+        let notice = String::from_utf8(output.stderr)?;
+        assert!(output.status.success(), "{notice}");
+        assert_eq!(String::from_utf8(output.stdout)?, expected);
+        notices.push(notice);
+
+        // The job holds the lock until it exits.
+        let lock = fs::File::open(data_file(&f, "warmup.lock")?)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lock.try_lock_shared().is_err() {
+            ensure!(Instant::now() < deadline, "the job is still running");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let log = fs::read_to_string(log)?;
+        assert!(log.contains("missing-runtime.so"), "{log}");
+        assert!(!hf.exists());
+    }
+    assert_eq!(notices[0].trim_end(), NOTICE);
+    let reason = format!("{NOTICE}; last attempt failed: ");
+    assert!(notices[1].starts_with(&reason), "{}", notices[1]);
+    assert!(notices[1].contains(missing.to_str().unwrap()));
+    assert_eq!(notices[1].lines().count(), 1);
     Ok(())
 }

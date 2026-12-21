@@ -23,14 +23,14 @@ How these were measured, and what each signal adds: [Benchmark method](#benchmar
 curl -fsSL https://raw.githubusercontent.com/AndreiIlie/scry/main/install.sh | sh
 scry install-agent        # skill for Claude Code, Codex and agy
 cd your-repo
-scry init                 # index and train; --background returns sooner
 scry locate "empty search returns an error"
 scry slice src/cache.rs --symbol Cache::refresh
 ```
 
 - `install.sh` installs a prebuilt binary for Linux x86_64 and aarch64 or macOS arm64, with ONNX Runtime embedded. It installs to `~/.local/bin` (`SCRY_INSTALL_DIR` overrides) and warns when that folder is not on `PATH`.
 - Elsewhere, or from source: `cargo install --git https://github.com/AndreiIlie/scry`. This build needs the ONNX Runtime 1.23.x CPU library: Scry looks in the usual Linux library and Python environment locations, or set `ORT_DYLIB_PATH` to its full path.
-- The first `init` or `locate` downloads the `lightonai/LateOn-Code-edge` model into the Hugging Face cache.
+- There is nothing to set up per repository. The first `locate` answers at once from text and Git history and prepares the full ranking in the background. `scry init` prepares ahead.
+- The first preparation downloads the `lightonai/LateOn-Code-edge` model into the Hugging Face cache.
 
 ## Commands
 
@@ -38,9 +38,9 @@ Every command but `install-agent` runs in the current checkout, or in another on
 
 ### `scry init`
 
-Prepares a repository so lookups get the full ranking from the start.
+Prepares a repository ahead of time, so even the first lookup gets the full ranking. It is optional: [`scry locate`](#scry-locate-query) prepares a repository by itself.
 
-- Reads Git history, indexes HEAD, encodes its committed files and trains the ranker on up to 200 past fixes, as `scry train` does.
+- Reads Git history, indexes HEAD, encodes its committed files and the working tree's edits, and trains the ranker on up to 200 past fixes, as `scry train` does.
 - It loads ONNX Runtime and the model first, so a broken setup fails before any work.
 - Progress goes to stderr, with counts at each tenth; the training report goes to stdout:
 
@@ -52,10 +52,8 @@ Prepares a repository so lookups get the full ranking from the start.
   scry: ready
   ```
 
-- `--background` reads history and indexes HEAD in the foreground, prints `scry: warming up in the background; log: <path>` and finishes in a background process. The log is `warmup.log` in the repository's data folder.
-- If another `init` or a cold `locate` is already warming the repository, `init` prints `scry: a warm-up is already running for this repository` and exits.
-- While a warm-up runs, `scry locate` still checks that ONNX Runtime loads, then ranks by the five text and Git signals alone, without the semantic signal or the trained ranker. It prints `scry: warming up; ranked by text and Git history until it finishes` to stderr, and its output is otherwise unchanged.
-- Without `init`, the first `locate` encodes the repository itself, which takes longer. While it fills the cache, concurrent lookups use the same five-signal ranking and notice as during a warm-up.
+- `--background` reads history and indexes HEAD in the foreground, prints `scry: warming up in the background; log: <path>` and finishes in a background process at the lowest CPU priority. The log is `warmup.log` in the repository's data folder.
+- If the repository is already being prepared, `init` prints `scry: a warm-up is already running for this repository` and exits.
 
 ### `scry locate QUERY`
 
@@ -68,9 +66,23 @@ Prepares a repository so lookups get the full ranking from the start.
 
   - `span` is the chunk that gave the file its semantic score: `location` (`path:start-end`), one-based inclusive `start_line` and `end_line`, and the enclosing declaration's qualified `scope` and `signature`.
   - `scope` and `signature` are `null` for plain-text chunks and code outside any declaration. `span` is `null` when no chunk scored, such as for a binary file.
-  - While a warm-up ranks without the semantic signal, `span` is the first chunk whose lines hold the most distinct query words, matched as whole words regardless of case. It is `null` when no line holds one.
+  - When a lookup ranks without the semantic signal, `span` is the first chunk whose lines hold the most distinct query words, matched as whole words regardless of case. It is `null` when no line holds one.
   - A path that is not valid UTF-8 is decoded lossily in `path`, with its raw bytes as a byte array in `path_bytes`.
 - Lookups include tracked edits and deletions and untracked files that Git doesn't ignore. The committed index refreshes when HEAD changes.
+
+A lookup never waits for a long preparation:
+
+| Repository | Answer |
+|---|---|
+| Not prepared yet | The five text and Git signals at once. A background process encodes the files and trains the ranker. |
+| Prepared, with at most 160 KiB of chunk text to encode | The full ranking, after encoding what changed. That takes about two seconds at most on a desktop CPU. |
+| Prepared, with more to encode | The five signals at once. A background process catches up without training again, and the next lookup after it finishes gets the full ranking. |
+
+- What is left to encode includes uncommitted edits. Their vectors are stored too, so an edit is encoded once, and not again when the same bytes are committed.
+- One process at a time prepares a repository, at the lowest CPU priority. It stores encoded files as it goes, and if it is interrupted, a later lookup continues from there. Its log is `warmup.log` in the repository's data folder.
+- A repository with too few past fixes to train counts as prepared once training has been tried.
+- A five-signal answer prints `scry: warming up; ranked by text and Git history until it finishes` to stderr, followed by the reason when the last attempt failed or the model did not load. Stdout keeps its format.
+- A missing runtime or model never fails a lookup. Each lookup tries the preparation again, so fixing the cause is enough.
 
 ### `scry slice PATH`
 
@@ -142,15 +154,15 @@ Each lookup scores every file by six signals:
 - **Past fixes**: BM25 over one document per reachable commit, its message plus the latest pre-fix wording of each linked issue or pull request. Each matching commit credits every current file it touched.
 - **Semantic**: tree-sitter chunks with file and scope headers (plain-text chunks otherwise), encoded with frozen `lightonai/LateOn-Code-edge` via `next-plaid-onnx` and scored by exact MaxSim. The best chunk ranks its file.
 
-During a warm-up or when no usable trained model is available, the signals are fused by reciprocal rank with equal weights. A file the query names gets six more rank-one votes for its full path or basename with extension, or one for its bare stem (the basename without its last extension, so `Cache::refresh` names `src/cache.rs`), split evenly among the files sharing that name. A trained model scores the files without these extra votes when it is used.
+In a five-signal answer or when no usable trained model is available, the signals are fused by reciprocal rank with equal weights. A file the query names gets six more rank-one votes for its full path or basename with extension, or one for its bare stem (the basename without its last extension, so `Cache::refresh` names `src/cache.rs`), split evenly among the files sharing that name. A trained model scores the files without these extra votes when it is used.
 
 ## Files and settings
 
-- Each repository's data lives in `~/.local/share/scry/<sha256 of its Git common directory>/`, shared by its linked worktrees: `scry.sqlite3` (history and index), `semantic.sqlite3` (committed chunk vectors), `ranker.json`, `adapter.json`, and `warmup.log`.
+- Each repository's data lives in `~/.local/share/scry/<sha256 of its Git common directory>/`, shared by its linked worktrees: `scry.sqlite3` (history and index), `semantic.sqlite3` (chunk vectors of committed files and uncommitted edits, and the preparation's state), `ranker.json`, `adapter.json`, and `warmup.log`.
 - Release binaries write their embedded ONNX Runtime once to `~/.local/share/scry/onnxruntime/` and load it from there.
 - `ORT_DYLIB_PATH` names an ONNX Runtime 1.23.x library to load instead, in any build.
 - The model comes from the Hugging Face cache (`$HF_HOME/hub`, by default `~/.cache/huggingface/hub`). On a miss, Scry downloads `tokenizer.json`, `onnx_config.json`, and the INT8 or FP32 weights from one model revision.
-- `init`, `locate`, `train`, `benchmark`, and `export-adapter` need the runtime and the model; while a warm-up runs, `locate` needs only the runtime. If either cannot load, the command exits with setup instructions.
+- `init`, `train`, `benchmark`, and `export-adapter` need the runtime and the model, and exit with setup instructions if either cannot load. `locate` works without them, and only its background preparation downloads the model.
 
 ## Benchmark method
 

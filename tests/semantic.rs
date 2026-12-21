@@ -270,7 +270,7 @@ fn committed_vectors_follow_blob_and_path_across_worktrees_and_rewinds() -> Resu
         0.
     );
     assert!(!dirty.contains_key("two"));
-    assert_eq!(count()?, 7);
+    assert_eq!(count()?, 9); // The two edits are stored beside the committed files.
     assert_eq!(locate(&linked)?, clean);
     assert_eq!(enc.counts().len(), cached.len() + 2);
     // Inspect the lexical cache too: its committed snapshot survived the dirty lookup.
@@ -510,7 +510,7 @@ fn semantic_votes_preserve_the_benchmark_wording_cutoff() -> Result<()> {
 }
 
 #[test]
-fn both_ranking_commands_report_the_missing_cpu_runtime_before_model_download() -> Result<()> {
+fn strict_commands_report_the_missing_cpu_runtime_before_model_download() -> Result<()> {
     let f = Fixture::new()?;
     let missing = f.home.join("missing-runtime.so");
     let hf = f.home.join("hf");
@@ -521,7 +521,8 @@ fn both_ranking_commands_report_the_missing_cpu_runtime_before_model_download() 
     let export_arg = export_dir.to_str().unwrap();
     for args in [
         &["benchmark"][..],
-        &["locate", "query"],
+        &["init"],
+        &["init", "--background"],
         &["train"],
         &["export-adapter", export_arg],
     ] {

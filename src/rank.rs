@@ -17,10 +17,9 @@ use crate::{
     index,
     semantic::{
         FileChunks, SemanticEncoder, adapter,
-        cache::{ActiveFiles, SemanticCache, encode_worktree},
+        cache::{ActiveFiles, Edits, SemanticCache},
         maxsim,
     },
-    warmup,
 };
 
 mod history;
@@ -148,111 +147,130 @@ impl<'a> BenchmarkRanker<'a> {
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(crate) enum LiveRanking {
-    Lexical,
-    Semantic,
-    Coordinate,
+/// One query's text and Git signals, with the exact source snapshot they scored.
+pub(crate) struct Lookup<'a> {
+    repo: &'a Repository,
+    query: &'a str,
+    changes: WorktreeChanges,
+    scores: Scores,
+    /// Files read from Git: neither changed in the working tree nor omitted from it.
+    pub committed: Vec<Entry>,
 }
 
-/// Hold the same snapshot through refresh and scoring, including when a
-/// different worktree shares this database. Only the committed refresh persists.
-/// The returned flag reports fallback after another process took the warm-up lock.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn live(
-    repo: &Repository,
-    db: &mut Connection,
-    head: &str,
-    query: &str,
-    root: &Path,
-    encoder: &dyn SemanticEncoder,
-    ranking: LiveRanking,
-    include_spans: bool,
-) -> Result<(Vec<RankedPath>, bool)> {
-    let changes = repo.worktree_changes(head)?;
-    let model = encoder.model_key().filter(|_| !query.trim().is_empty());
-    let (mut scores, committed) = refreshed(repo, db, head, &changes, |files| {
-        let mut overlay = files.savepoint()?;
-        index::overlay(&overlay, &changes)?;
-        let scores = lexical_scores(&overlay, query, HistoryScope::Live(head))?;
-        // Overlay rows have a NULL blob; deleted and sparse omitted paths have no row.
-        let mut committed = Vec::new();
-        if model.is_some() || (include_spans && ranking == LiveRanking::Lexical) {
-            committed = committed_files(&overlay)?;
-        }
-        overlay.rollback()?;
-        overlay.commit()?; // RELEASE the rolled-back savepoint.
-        Ok((scores, committed))
-    })?;
-    let mut active = ActiveFiles::new();
-    let mut documents = None;
-    if let Some(model) = model
-        && let embedding = encoder.encode_query(query)?
-        && embedding.nrows() > 0
-    {
-        let mut cache = SemanticCache::open_at(repo, root)?;
-        let mut missing = cache.get_many(model, committed.iter(), &mut active)?;
-        let warmup = if ranking == LiveRanking::Coordinate && !missing.is_empty() {
-            let Some(warmup) = warmup::start(repo, root)? else {
-                let mut results = top_paths(&scores, None);
-                if include_spans {
-                    lexical_spans(repo, &changes, &committed, query, &mut results)?;
-                }
-                return Ok((results, true));
-            };
-            // A previous holder may have published these rows after our first read.
-            missing = cache.get_many(model, missing.into_iter(), &mut active)?;
-            Some(warmup)
-        } else {
-            None
-        };
-        documents = Some((model, embedding, cache, missing, warmup));
+impl<'a> Lookup<'a> {
+    /// Hold the same snapshot through refresh and scoring, including when a
+    /// different worktree shares this database. Only the committed refresh persists.
+    pub fn new(
+        repo: &'a Repository,
+        db: &mut Connection,
+        head: &str,
+        query: &'a str,
+    ) -> Result<Self> {
+        let changes = repo.worktree_changes(head)?;
+        let (scores, committed) = refreshed(repo, db, head, &changes, |files| {
+            let mut overlay = files.savepoint()?;
+            index::overlay(&overlay, &changes)?;
+            let scores = lexical_scores(&overlay, query, HistoryScope::Live(head))?;
+            // Overlay rows have a NULL blob; deleted and sparse omitted paths have no row.
+            let committed = committed_files(&overlay)?;
+            overlay.rollback()?;
+            overlay.commit()?; // RELEASE the rolled-back savepoint.
+            Ok((scores, committed))
+        })?;
+        Ok(Self {
+            repo,
+            query,
+            changes,
+            scores,
+            committed,
+        })
     }
 
-    let (weights, adapter) = if ranking == LiveRanking::Lexical {
-        (None, None)
-    } else {
-        (
-            model::load(&model::path(repo, root)?, encoder.model_key())?,
-            adapter::load(&adapter::path(repo, root)?, encoder.model_key())?,
-        )
-    };
-    let mut winners = BTreeMap::new();
-    if let Some((model, embedding, mut cache, missing, warmup)) = documents {
-        let query_embedding = match &adapter {
-            Some(adapter) => adapter.transform(&embedding)?,
-            None => Cow::Borrowed(&embedding),
-        };
-        cache.encode_missing(repo, model, encoder, missing, &mut active, |_, _| Ok(()))?;
-        drop(warmup);
-        let mut files: Vec<_> = active
-            .into_iter()
-            .map(|(path, (_, chunks))| (path, chunks))
-            .collect();
-        encode_worktree(&changes, encoder, &mut files)?;
-        fuse_semantic(&mut scores, &query_embedding, &files, |path, index| {
-            if include_spans {
-                winners.insert(path.to_vec(), index);
-            }
-        });
+    pub fn edits(&self, head: &str) -> Edits<'_> {
+        Edits::new(&self.changes, head)
     }
-    let mut results = top_paths(&scores, weights.as_ref());
-    if ranking == LiveRanking::Lexical {
-        if include_spans {
-            lexical_spans(repo, &changes, &committed, query, &mut results)?;
+
+    /// Without words to match, a lookup has no semantic signal.
+    pub fn is_blank(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+
+    /// The query's embedding, or None when it gives no semantic signal.
+    pub fn embed(&self, encoder: &dyn SemanticEncoder) -> Result<Option<Array2<f32>>> {
+        if self.is_blank() || encoder.model_key().is_none() {
+            return Ok(None);
         }
-    } else {
+        Ok(Some(encoder.encode_query(self.query)?).filter(|embedding| embedding.nrows() > 0))
+    }
+
+    /// Rank by the text and Git signals alone, untrained.
+    pub fn five_signals(&self, include_spans: bool) -> Result<Vec<RankedPath>> {
+        let mut results = top_paths(&self.scores, None);
+        if include_spans {
+            lexical_spans(
+                self.repo,
+                &self.changes,
+                &self.committed,
+                self.query,
+                &mut results,
+            )?;
+        }
+        Ok(results)
+    }
+
+    /// Rank by every signal and the trained model, encoding files without stored vectors.
+    pub fn full(
+        mut self,
+        head: &str,
+        data: &Path,
+        encoder: &dyn SemanticEncoder,
+        embedding: Option<Array2<f32>>,
+        include_spans: bool,
+    ) -> Result<Vec<RankedPath>> {
+        let weights = model::load(&model::path(self.repo, data)?, encoder.model_key())?;
+        let adapter = adapter::load(&adapter::path(self.repo, data)?, encoder.model_key())?;
+        let mut winners = BTreeMap::new();
+        if let (Some(model), Some(embedding)) = (encoder.model_key(), embedding) {
+            let query_embedding = match &adapter {
+                Some(adapter) => adapter.transform(&embedding)?,
+                None => Cow::Borrowed(&embedding),
+            };
+            let edits = Edits::new(&self.changes, head);
+            let mut cache = SemanticCache::open_at(self.repo, data)?;
+            let mut active = ActiveFiles::new();
+            let files = self.committed.iter().chain(edits.entries());
+            let missing = cache.get_many(model, files, &mut active)?;
+            cache.encode_missing(
+                self.repo,
+                model,
+                encoder,
+                &missing,
+                &edits,
+                &mut active,
+                |_, _| Ok(()),
+            )?;
+            let files: Vec<_> = active
+                .into_iter()
+                .map(|(path, (_, chunks))| (path, chunks))
+                .collect();
+            fuse_semantic(&mut self.scores, &query_embedding, &files, |path, index| {
+                if include_spans {
+                    winners.insert(path.to_vec(), index);
+                }
+            });
+        }
+        let mut results = top_paths(&self.scores, weights.as_ref());
         // Reconstruct metadata only for displayed winners.
         set_spans(
-            repo,
-            &changes,
-            &committed,
+            self.repo,
+            &self.changes,
+            &self.committed,
             &mut results,
             |path| winners.contains_key(path),
             |path, bytes| winning_span(path, bytes, winners[path]).map(Some),
         )?;
+        Ok(results)
     }
-    Ok((results, false))
 }
 
 /// Without the semantic signal, a result's span is its chunk holding the most distinct query terms.

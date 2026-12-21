@@ -2,10 +2,7 @@ use std::{io, num::NonZeroUsize, path::PathBuf};
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use scry::{
-    git::Repository,
-    semantic::{OnnxEncoder, encoder::check_runtime},
-};
+use scry::{git::Repository, semantic::OnnxEncoder};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -69,6 +66,8 @@ enum Command {
         background: bool,
         #[arg(long = scry::BACKGROUND_CHILD_FLAG, hide = true, value_name = "COMMIT")]
         background_child: Option<String>,
+        #[arg(long = scry::KEEP_RANKER_FLAG, hide = true, requires = "background_child")]
+        keep_ranker: bool,
     },
 }
 
@@ -99,8 +98,8 @@ fn main() -> Result<()> {
             &scry::store::data_root()?,
             &query,
             json,
-            check_runtime,
-            OnnxEncoder::load,
+            OnnxEncoder::load_cached,
+            |job| job.detach(),
             io::stdout().lock(),
             io::stderr(),
         ),
@@ -145,11 +144,12 @@ fn main() -> Result<()> {
         Command::Init {
             background,
             background_child,
+            keep_ranker,
         } => scry::run_init(
             &repo()?,
             &scry::store::data_root()?,
             match (background, background_child) {
-                (_, Some(head)) => scry::Init::BackgroundChild { head },
+                (_, Some(head)) => scry::Init::BackgroundChild { head, keep_ranker },
                 (true, None) => scry::Init::Background,
                 (false, None) => scry::Init::Foreground,
             },

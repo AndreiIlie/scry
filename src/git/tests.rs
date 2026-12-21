@@ -84,3 +84,25 @@ fn a_long_history_is_visited_without_reading_ahead() -> Result<()> {
     assert_eq!(visited, COMMITS);
     Ok(())
 }
+
+#[test]
+fn blob_ids_match_git_in_both_object_formats() {
+    for format in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", &format!("--object-format={format}")]);
+        for bytes in [&b""[..], b"text\r\n", b"\0\xff"] {
+            fs::write(dir.path().join("file"), bytes).unwrap();
+            let id = git(&["hash-object", "--no-filters", "file"]);
+            assert_eq!(blob_oid(bytes, &id), id);
+        }
+    }
+}

@@ -80,7 +80,7 @@ fn init_runtime(explicit: Option<&Path>) -> Result<()> {
 /// ort records its library as loaded even when loading fails, so a second
 /// attempt would report success with nothing loaded. Later calls repeat the
 /// first outcome instead of trying again.
-pub fn check_runtime() -> Result<()> {
+fn check_runtime() -> Result<()> {
     static LOADED: Mutex<Option<bool>> = Mutex::new(None);
     let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
     match *loaded {
@@ -247,13 +247,17 @@ fn cached_model(repo_dir: &Path) -> Option<ModelFiles> {
     dirs.into_iter().find_map(ModelFiles::in_snapshot)
 }
 
-fn resolve_model() -> Result<ModelFiles> {
+fn local_model() -> Option<ModelFiles> {
     let repo = Repo::model(MODEL.to_owned());
-    let local = Cache::from_env().path().join(repo.folder_name());
-    if let Some(files) = cached_model(&local) {
+    cached_model(&Cache::from_env().path().join(repo.folder_name()))
+}
+
+fn resolve_model() -> Result<ModelFiles> {
+    if let Some(files) = local_model() {
         return Ok(files);
     }
 
+    let repo = Repo::model(MODEL.to_owned());
     let api = ApiBuilder::from_env()
         .with_token(None)
         .with_progress(false)
@@ -290,11 +294,24 @@ pub struct OnnxEncoder {
 }
 
 impl OnnxEncoder {
+    /// Load the model, downloading it when the Hugging Face cache lacks it.
     pub fn load() -> Result<Self> {
         check_runtime()?;
-        let files = resolve_model().with_context(|| {
+        Self::from_files(resolve_model().with_context(|| {
             format!("Cannot load {MODEL}. Check Hugging Face access or cache a snapshot with {TOKENIZER}, {CONFIG}, and {INT8} or {FP32}.")
-        })?;
+        })?)
+    }
+
+    /// Load the model only if the Hugging Face cache holds it.
+    pub fn load_cached() -> Result<Self> {
+        check_runtime()?;
+        Self::from_files(
+            local_model()
+                .with_context(|| format!("{MODEL} is not in the local Hugging Face cache."))?,
+        )
+    }
+
+    fn from_files(files: ModelFiles) -> Result<Self> {
         let threads = std::thread::available_parallelism().map_or(MAX_CPU_THREADS, |n| n.get());
         let model = Colbert::builder(&files.dir)
             .with_execution_provider(ExecutionProvider::Cpu)

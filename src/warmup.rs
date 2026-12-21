@@ -1,10 +1,9 @@
-//! An explicit warm-up or a cold lookup filling the semantic cache holds an
-//! exclusive lock on warmup.lock. The OS releases it when its last holder exits.
+//! A preparation, or a lookup encoding a small change, holds an exclusive lock on
+//! warmup.lock. The OS releases it when its last holder exits.
 
 use std::{
     env,
     fs::{File, TryLockError},
-    io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -13,42 +12,17 @@ use anyhow::{Context, Result};
 
 use crate::{git::Repository, store};
 
-/// The hidden `init` flag of a background warm-up's own process.
+/// The hidden `init` flag of a background preparation's own process.
 pub const BACKGROUND_CHILD_FLAG: &str = "background-child";
+/// The hidden `init` flag that keeps a ranking already trained with the loaded model.
+pub const KEEP_RANKER_FLAG: &str = "keep-ranker";
 
 /// This process's hold on a repository's warm-up.
 pub(crate) struct Warmup(File);
 
-fn lock_path(repo: &Repository, data: &Path) -> Result<PathBuf> {
-    Ok(store::repo_data_dir(repo, data)?.join("warmup.lock"))
-}
-
-/// A shared probe fails only while a warm-up holds the lock, never because of another probe.
-fn held(file: &File, path: &Path) -> Result<bool> {
-    match file.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("probing {}", path.display()))
-        }
-    }
-}
-
-/// Whether a warm-up of this repository is running now.
-pub(crate) fn running(repo: &Repository, data: &Path) -> Result<bool> {
-    let path = lock_path(repo, data)?;
-    match File::open(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        file => held(
-            &file.with_context(|| format!("opening {}", path.display()))?,
-            &path,
-        ),
-    }
-}
-
-/// Take this repository's warm-up without waiting for another cache fill.
+/// Take this repository's warm-up, or None while another process holds it.
 pub(crate) fn start(repo: &Repository, data: &Path) -> Result<Option<Warmup>> {
-    let path = lock_path(repo, data)?;
+    let path = store::repo_data_dir(repo, data)?.join("warmup.lock");
     let file = File::options()
         .read(true)
         .write(true)
@@ -56,28 +30,47 @@ pub(crate) fn start(repo: &Repository, data: &Path) -> Result<Option<Warmup>> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(Warmup(file))),
-            Err(TryLockError::WouldBlock) => {
-                if held(&file, &path)? {
-                    return Ok(None);
-                }
-                // A shared probe can briefly block acquisition. Retry once we release ours.
-                file.unlock()
-                    .with_context(|| format!("unlocking {}", path.display()))?;
-            }
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {}", path.display()));
-            }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Warmup(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("locking {}", path.display()))
         }
+    }
+}
+
+/// A preparation that a lookup needs, holding the repository's warm-up.
+pub struct BackgroundJob<'a> {
+    pub(crate) warmup: Warmup,
+    pub(crate) repo: &'a Repository,
+    pub(crate) data: &'a Path,
+    pub(crate) head: &'a str,
+}
+
+impl BackgroundJob<'_> {
+    /// The commit whose history and index the lookup prepared.
+    pub fn head(&self) -> &str {
+        self.head
+    }
+
+    /// Continue in a process of its own, which trains only if this model has no training yet.
+    pub fn detach(self) -> Result<()> {
+        self.warmup
+            .detach(self.repo, self.data, self.head, true)
+            .map(drop)
     }
 }
 
 impl Warmup {
     /// Continue at `head` in a new `scry init` process that holds this lock as its standard
     /// input, so no lookup can miss the warm-up while it starts. Returns the process's log.
-    pub(crate) fn detach(self, repo: &Repository, data: &Path, head: &str) -> Result<PathBuf> {
+    pub(crate) fn detach(
+        self,
+        repo: &Repository,
+        data: &Path,
+        head: &str,
+        keep_ranker: bool,
+    ) -> Result<PathBuf> {
         let log_path = store::repo_data_dir(repo, data)?.join("warmup.log");
         let log =
             File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
@@ -88,16 +81,48 @@ impl Warmup {
         }
         command
             .arg("init")
-            .arg(format!("--{BACKGROUND_CHILD_FLAG}={head}"))
+            .arg(format!("--{BACKGROUND_CHILD_FLAG}={head}"));
+        if keep_ranker {
+            command.arg(format!("--{KEEP_RANKER_FLAG}"));
+        }
+        command
             .stdin(Stdio::from(self.0))
             .stdout(log.try_clone()?)
             .stderr(log);
         // Keep the terminal's Ctrl-C away from it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        lower_priority(&mut command);
         // It outlives this process, which never waits for it.
         #[allow(clippy::zombie_processes)]
         command.spawn().context("starting the background warm-up")?;
         Ok(log_path)
+    }
+}
+
+/// Run `command` and its children at the lowest CPU priority.
+fn lower_priority(command: &mut Command) {
+    // SAFETY: the closure makes one system call between fork and exec.
+    #[cfg(unix)]
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || {
+            libc::nice(19);
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_commands_run_at_the_lowest_priority() {
+        let mut command = Command::new("nice");
+        lower_priority(&mut command);
+        let output = command.output().unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "19");
     }
 }

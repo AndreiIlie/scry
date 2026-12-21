@@ -12,6 +12,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
 
 #[cfg(test)]
 mod tests;
@@ -581,6 +583,18 @@ fn review_field(line: &str) -> Option<bool> {
             .is_some_and(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())),
         _ => return None,
     })
+}
+
+/// The ID Git gives `bytes` stored unconverted as a blob, in the object format of the ID `like`.
+pub(crate) fn blob_oid(bytes: &[u8], like: &str) -> String {
+    let header = format!("blob {}\0", bytes.len());
+    if like.len() == 64 {
+        let hash = Sha256::new().chain_update(header).chain_update(bytes);
+        format!("{:x}", hash.finalize())
+    } else {
+        let hash = Sha1::new().chain_update(header).chain_update(bytes);
+        format!("{:x}", hash.finalize())
+    }
 }
 
 fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {

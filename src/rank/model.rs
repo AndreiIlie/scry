@@ -397,6 +397,17 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 
 /// None selects the equal-weight baseline: no model, another format or encoder, or too few cases.
 pub(crate) fn load(path: &Path, model_key: Option<&str>) -> Result<Option<Weights>> {
+    Ok(read(path)?
+        .filter(|(trained_for, _)| trained_for.as_deref() == model_key)
+        .map(|(_, weights)| weights))
+}
+
+/// The semantic model that a usable saved ranker was trained with.
+pub(crate) fn trained_for(path: &Path) -> Result<Option<String>> {
+    Ok(read(path)?.and_then(|(trained_for, _)| trained_for))
+}
+
+fn read(path: &Path) -> Result<Option<(Option<String>, Weights)>> {
     #[derive(Deserialize)]
     struct Version {
         schema_version: u64,
@@ -412,10 +423,10 @@ pub(crate) fn load(path: &Path, model_key: Option<&str>) -> Result<Option<Weight
     }
     let file: ModelFile = serde_json::from_slice(&bytes).with_context(invalid)?;
     let weights = file.weights.weights();
-    Ok((file.trained_cases >= MIN_TRAINING_CASES
-        && file.model_key.as_deref() == model_key
-        && weights.iter().all(|w| w.is_finite()))
-    .then_some(weights))
+    Ok(
+        (file.trained_cases >= MIN_TRAINING_CASES && weights.iter().all(|w| w.is_finite()))
+            .then_some((file.model_key, weights)),
+    )
 }
 
 #[cfg(test)]

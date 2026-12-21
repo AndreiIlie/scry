@@ -1,16 +1,65 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{ChunkEmbedding, FileChunks, SemanticEncoder};
 use crate::{
     chunk::chunk_file,
-    git::{Change, Entry, Repository, WorktreeChanges},
+    git::{Change, Entry, Repository, WorktreeChanges, blob_oid},
     store,
 };
 
 pub(crate) type ActiveFiles = BTreeMap<Vec<u8>, (String, Arc<FileChunks>)>;
+
+/// Chunk text a lookup encodes before answering: about two seconds on a desktop CPU.
+const INLINE_TEXT: usize = 160 * 1024;
+
+/// Edited and untracked files, each as the blob Git would store for the same bytes,
+/// so its vectors are found again once it is committed unchanged. Ordered by path.
+#[derive(Default)]
+pub(crate) struct Edits<'a>(Vec<(Entry, &'a [u8])>);
+
+impl<'a> Edits<'a> {
+    pub fn new(changes: &'a WorktreeChanges, head: &str) -> Self {
+        Self(
+            changes
+                .iter()
+                .filter_map(|(path, bytes)| {
+                    let bytes = bytes.as_deref()?;
+                    let entry = Entry {
+                        path: path.clone(),
+                        oid: blob_oid(bytes, head),
+                        is_blob: true,
+                    };
+                    Some((entry, bytes))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.0.iter().map(|(entry, _)| entry)
+    }
+
+    fn bytes(&self, entry: &Entry) -> Option<&'a [u8]> {
+        let index = self
+            .0
+            .binary_search_by(|(edit, _)| edit.path.cmp(&entry.path))
+            .ok()?;
+        let (edit, bytes) = &self.0[index];
+        (edit.oid == entry.oid).then_some(*bytes)
+    }
+}
+
+/// How far this repository's preparation has come.
+#[derive(Default)]
+pub(crate) struct Preparation {
+    /// The model that training last finished for, even with too few cases for a ranker.
+    pub model_key: Option<String>,
+    /// Why the last background attempt failed.
+    pub failure: Option<String>,
+}
 
 pub(crate) struct SemanticCache(Connection);
 
@@ -23,9 +72,68 @@ impl SemanticCache {
                  model_key TEXT NOT NULL, path BLOB NOT NULL,
                  blob_oid TEXT NOT NULL, chunks BLOB NOT NULL,
                  PRIMARY KEY (model_key, path, blob_oid)
-             ) WITHOUT ROWID;"],
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS preparation (
+                 id INTEGER PRIMARY KEY CHECK(id = 1), model_key TEXT, failure TEXT
+             );"],
         )?;
         Ok(Self(db))
+    }
+
+    pub fn preparation(&self) -> Result<Preparation> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT model_key, failure FROM preparation WHERE id = 1",
+                [],
+                |row| {
+                    Ok(Preparation {
+                        model_key: row.get(0)?,
+                        failure: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Record that training finished for `model`.
+    pub fn set_prepared(&self, model: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO preparation(id, model_key, failure) VALUES (1, ?, NULL)",
+            [model],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_failure(&self, failure: Option<&str>) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO preparation(id, failure) VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET failure = excluded.failure",
+            [failure],
+        )?;
+        Ok(())
+    }
+
+    /// The entries without stored vectors, found without reading any vectors.
+    pub fn missing<'a>(
+        &mut self,
+        model: &str,
+        entries: impl Iterator<Item = &'a Entry>,
+    ) -> Result<Vec<&'a Entry>> {
+        let mut missing = Vec::new();
+        let tx = self.0.transaction()?;
+        let mut stored = tx.prepare(
+            "SELECT 1 FROM semantic_files WHERE model_key = ? AND path = ? AND blob_oid = ?",
+        )?;
+        for entry in entries {
+            if !stored.exists(params![model, entry.path, entry.oid])? {
+                missing.push(entry);
+            }
+        }
+        drop(stored);
+        tx.commit()?;
+        Ok(missing)
     }
 
     /// Keep a single read snapshot and use the exact primary key for every lookup.
@@ -120,43 +228,28 @@ impl SemanticCache {
                 missing.push(entry);
             }
         }
-        if !missing.is_empty() {
-            self.load_committed(repo, model, encoder, missing.into_iter(), active)?;
-        }
-        Ok(())
+        let missing = self.get_many(model, missing.into_iter(), active)?;
+        self.encode_missing(
+            repo,
+            model,
+            encoder,
+            &missing,
+            &Edits::default(),
+            active,
+            |_, _| Ok(()),
+        )
     }
 
-    pub fn load_committed<'a>(
+    /// Encode, store and activate `missing`, reporting encoded and total files, from zero,
+    /// after each stored batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_missing(
         &mut self,
         repo: &Repository,
         model: &str,
         encoder: &dyn SemanticEncoder,
-        entries: impl Iterator<Item = &'a Entry>,
-        active: &mut ActiveFiles,
-    ) -> Result<()> {
-        self.load_committed_with_progress(repo, model, encoder, entries, active, |_, _| Ok(()))
-    }
-
-    /// Report encoded and total uncached files, from zero, after each stored batch.
-    pub fn load_committed_with_progress<'a>(
-        &mut self,
-        repo: &Repository,
-        model: &str,
-        encoder: &dyn SemanticEncoder,
-        entries: impl Iterator<Item = &'a Entry>,
-        active: &mut ActiveFiles,
-        progress: impl FnMut(usize, usize) -> Result<()>,
-    ) -> Result<()> {
-        let missing = self.get_many(model, entries, active)?;
-        self.encode_missing(repo, model, encoder, missing, active, progress)
-    }
-
-    pub(crate) fn encode_missing(
-        &mut self,
-        repo: &Repository,
-        model: &str,
-        encoder: &dyn SemanticEncoder,
-        missing: Vec<&Entry>,
+        missing: &[&Entry],
+        edits: &Edits,
         active: &mut ActiveFiles,
         mut progress: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
@@ -171,14 +264,7 @@ impl SemanticCache {
             }
             Ok(())
         });
-        repo.read_blobs(missing.into_iter(), |entry, contents| {
-            let bytes = contents.with_context(|| {
-                format!(
-                    "missing Git blob {} for {}",
-                    entry.oid,
-                    String::from_utf8_lossy(&entry.path)
-                )
-            })?;
+        read_files(repo, missing, edits, |entry, bytes| {
             batch.push(
                 (entry.path.clone(), entry.oid.clone()),
                 chunk_file(&entry.path, bytes),
@@ -186,28 +272,78 @@ impl SemanticCache {
         })?;
         batch.flush()
     }
+
+    /// Encode and store files already chunked by `chunk_inline`.
+    pub fn encode_chunked(
+        &mut self,
+        model: &str,
+        encoder: &dyn SemanticEncoder,
+        files: Vec<ChunkedFile>,
+    ) -> Result<()> {
+        let mut batch = DocumentBatch::new(encoder, |files| self.put_many(model, &files));
+        for (entry, chunks) in files {
+            batch.push((entry.path.clone(), entry.oid.clone()), chunks)?;
+        }
+        batch.flush()
+    }
 }
 
-pub(crate) fn encode_worktree(
-    changes: &WorktreeChanges,
-    encoder: &dyn SemanticEncoder,
-    files: &mut Vec<(Vec<u8>, Arc<FileChunks>)>,
-) -> Result<()> {
-    let mut batch = DocumentBatch::new(encoder, |encoded| {
-        files.extend(
-            encoded
-                .into_iter()
-                .map(|(path, chunks)| (path, Arc::new(chunks))),
-        );
-        Ok(())
-    });
-    for (path, bytes) in changes {
-        if let Some(bytes) = bytes {
-            let chunks = chunk_file(path, bytes);
-            batch.push(path.clone(), chunks)?;
+pub(crate) type ChunkedFile<'a> = (&'a Entry, Vec<String>);
+
+/// Chunk `missing` if a lookup can encode it all before answering. None means it can't;
+/// the files after the one that passed the limit are left unread.
+pub(crate) fn chunk_inline<'a>(
+    repo: &Repository,
+    missing: &[&'a Entry],
+    edits: &Edits,
+) -> Result<Option<Vec<ChunkedFile<'a>>>> {
+    let mut files = Vec::with_capacity(missing.len().min(BATCH_SIZE));
+    let mut size = 0;
+    for batch in missing.chunks(BATCH_SIZE) {
+        let mut chunked = BTreeMap::new();
+        read_files(repo, batch, edits, |entry, bytes| {
+            if size <= INLINE_TEXT {
+                let chunks = chunk_file(&entry.path, bytes);
+                size += chunks.iter().map(String::len).sum::<usize>();
+                chunked.insert(entry.path.clone(), chunks);
+            }
+            Ok(())
+        })?;
+        if size > INLINE_TEXT {
+            return Ok(None);
+        }
+        for entry in batch {
+            let chunks = chunked.remove(&entry.path).context("unread file")?;
+            files.push((*entry, chunks));
         }
     }
-    batch.flush()
+    Ok(Some(files))
+}
+
+/// Read each entry from the edit it stands for, else from Git.
+fn read_files(
+    repo: &Repository,
+    entries: &[&Entry],
+    edits: &Edits,
+    mut visit: impl FnMut(&Entry, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut committed = Vec::new();
+    for &entry in entries {
+        match edits.bytes(entry) {
+            Some(bytes) => visit(entry, bytes)?,
+            None => committed.push(entry),
+        }
+    }
+    repo.read_blobs(committed.into_iter(), |entry, contents| {
+        let bytes = contents.with_context(|| {
+            format!(
+                "missing Git blob {} for {}",
+                entry.oid,
+                String::from_utf8_lossy(&entry.path)
+            )
+        })?;
+        visit(entry, bytes)
+    })
 }
 
 // Group small files into one encoder call. A large file gets several calls,

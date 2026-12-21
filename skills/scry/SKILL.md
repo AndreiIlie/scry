@@ -29,7 +29,10 @@ It prints a JSON array of up to ten results, best first:
 - `span` is `null` when no chunk matched, for example in a binary file.
 - `path_bytes` appears only when the path is not valid UTF-8.
 
-The first lookup in a repository builds its index and may download the model, so it can be slow.
+No setup is needed.
+The first lookup in a repository, or one after a large change, answers at once from text and Git history and prepares the full ranking in the background.
+It then prints `scry: warming up; ...` to stderr, with the reason if the last attempt failed.
+Use those results as they are. Don't wait or run `scry init`; a later lookup gets the full ranking once the preparation finishes.
 Lookups include uncommitted edits and untracked files that Git does not ignore.
 
 ## 2. Slice
