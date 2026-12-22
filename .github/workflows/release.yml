@@ -50,8 +50,12 @@ jobs:
       - name: Smoke test
         shell: bash
         run: |
-          target/release/scry locate "load the bundled ONNX Runtime" | tee locate.txt
+          # init fails without the runtime or the model. locate answers either way, and
+          # prints a notice when it cannot use them.
+          target/release/scry init
+          target/release/scry locate "load the bundled ONNX Runtime" 2> notice.txt | tee locate.txt
           test -s locate.txt
+          test ! -s notice.txt
       - name: Package
         shell: bash
         run: |
